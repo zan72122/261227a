@@ -1,0 +1,840 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,minimum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#e9dcc4">
+<title>はい ふたりぐみ つくって</title>
+<style>
+*{box-sizing:border-box;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;position:fixed;inset:0;overflow:hidden;overscroll-behavior:none;background:#e9dcc4}
+canvas{display:block;width:100%;height:100%;outline:none}
+#hud{position:fixed;left:max(22px,env(safe-area-inset-left));top:max(18px,env(safe-area-inset-top));display:flex;gap:14px;pointer-events:none}
+.dot{width:30px;height:30px;border-radius:50%;border:4px solid #fff;background:#0002;box-shadow:0 3px 8px #0003;transition:background .4s,transform .4s}
+.dot.now{background:#fff;transform:scale(1.18);animation:pulse 1.2s ease-in-out infinite}
+.dot.pair{background:#e5463b}
+.dot.teach{background:#2c62c9}
+@keyframes pulse{50%{transform:scale(1.0)}}
+#again{position:fixed;right:max(22px,env(safe-area-inset-right));top:max(18px,env(safe-area-inset-top));width:84px;height:84px;padding:0;border:5px solid #fff;border-radius:50%;background:radial-gradient(circle at 40% 35%,#ff7a6b,#d83a30);box-shadow:0 6px 0 #9c2a22,0 10px 20px #0004;cursor:pointer}
+#again svg{width:46px;height:46px;display:block;margin:auto}
+#again:active{transform:translateY(4px) scale(.96)}
+#again[hidden]{display:none}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="gym"></canvas>
+<div id="hud"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>
+<button id="again" hidden aria-label="again"><svg viewBox="0 0 48 48"><path d="M24 8a16 16 0 1 0 15.5 20" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round"/><path d="M24 1l9 7-9 7z" fill="#fff"/></svg></button>
+<script type="module">
+import * as THREE from 'three';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+
+const {sin,cos,abs,sqrt,exp,min,max,hypot,atan2,PI}=Math,TAU=PI*2;
+const clamp=(x,a=0,b=1)=>max(a,min(b,x)),mix=(a,b,t)=>a+(b-a)*t;
+const damp=(a,b,k,dt)=>a+(b-a)*(1-exp(-k*dt));
+function rng(seed){let s=(seed>>>0)||1;return()=>{s=(Math.imul(s,1664525)+1013904223)>>>0;return s/4294967296}}
+
+// ===================== 物量（数値で定める） =====================
+// 段階は3つ。人数はいつも奇数なので、必ず1人余る。
+const STAGES=[
+  {n:7,  react:[1.6,7.0], duo:false, star:false},   // 段階1: 7人 → 3組＋余り1
+  {n:11, react:[1.3,6.4], duo:true,  star:false},   // 段階2: 11人 → 5組＋余り1（いつも一緒の2人が入る）
+  {n:15, react:[1.1,6.0], duo:true,  star:true },   // 段階3: 15人 → 7組＋余り1（人気者が入る）
+];
+const MAX_KIDS=15, MAX_PAIRS=7, RACK_PEGS=3, STAR_LAMPS=24;
+const ZONE={x0:-8,x1:8,z0:-4,z1:4.4};          // 歩き回る範囲 16×8.4 m
+const WALL_BAND={x0:6.9,x1:7.9};               // 壁ぎわの子が歩く帯
+const SPD={wander:.55,chase:1.35,called:1.3,player:1.4,line:1.6,gather:2.3,trudge:.7,teacher:2.1};
+const TOUCH=.62, SEP=.56, TURN=.45, PICK_M=2.4, PICK_PX=70, GATHER_MIN=2.2, DONE_T=3.6;
+const LINE_Z=-6.6, SLOT0=-6, SLOT_W=2.0;      // 奥の壁ぎわの列、1組 2.0 m 間隔
+const TEACHER_HOME={x:-9.5,z:2.2}, DOOR={x:12.2,z:3.2};
+const ID_PLAYER=0, ID_WALL=1, ID_DUO=[7,8], ID_STAR=11;
+const HAT_GROW=.3;                             // 余りが出るたび先生の帽子が大きくなる量
+
+// ===================== 世界（描画と切り離した状態と規則） =====================
+const dist=(a,b)=>hypot(a.x-b.x,a.z-b.z);
+const FREE_MODES={wander:1,chase:1,called:1,player:1};
+const isFree=k=>k.hat==='white'&&!!FREE_MODES[k.mode];
+function chasers(W,k){
+  const out=[];
+  for(const c of W.kids)if(c!==k&&c.kind!=='player'&&c.mode==='chase'&&c.target===k.id&&isFree(c))out.push(c);
+  return out;
+}
+function makeWorld(si,seed,prev){
+  const st=STAGES[si],R=rng(seed),kids=[],spots=[{x:0,z:2.6}];
+  const ok=(x,z)=>spots.every(s=>hypot(s.x-x,s.z-z)>1.45);
+  for(let i=1;i<st.n;i++){
+    let x,z,tries=0;
+    if(i===ID_DUO[1]){const a=spots[ID_DUO[0]];spots.push({x:a.x+1.0,z:clamp(a.z+.2,ZONE.z0,ZONE.z1)});continue}
+    do{
+      if(i===ID_WALL){x=mix(WALL_BAND.x0,WALL_BAND.x1,R());z=mix(-3.2,3.8,R())}
+      else if(i===ID_STAR){x=mix(-2,2,R());z=mix(-2.4,.4,R())}
+      else{x=mix(ZONE.x0+.4,5.4,R());z=mix(ZONE.z0+.3,ZONE.z1-.3,R())}
+    }while(!ok(x,z)&&++tries<300);
+    spots.push({x,z});
+  }
+  for(let i=0;i<st.n;i++){
+    const p=prev&&prev.kids[i];
+    const kind=i===ID_PLAYER?'player':i===ID_WALL?'wall':(st.duo&&ID_DUO.includes(i))?'duo':(st.star&&i===ID_STAR)?'star':'kid';
+    let x=spots[i].x,z=spots[i].z;
+    if(prev){if(p){x=p.x;z=p.z}else{x=DOOR.x+(i%4)*.7;z=DOOR.z+((i>>1)%2)*.8-.4}}
+    kids.push({id:i,kind,x,z,hx:0,hz:1,spd:0,sx:spots[i].x,sz:spots[i].z,hat:'white',
+      mode:'gather',target:-1,called:false,turnT:0,
+      react:kind==='duo'?.25:kind==='wall'?99:mix(st.react[0],st.react[1],R()),
+      pop:kind==='star'?3:kind==='wall'?-2:R()*.6,partner:-1,slot:-1,wx:x,wz:z,wT:0,lineX:0});
+  }
+  const t=prev?prev.teacher:TEACHER_HOME;
+  return {si,st,R,t:0,phase:'gather',playT:0,leftT:0,doneT:0,kids,pairs:[],lineup:0,called:-1,moveTo:null,
+    playerState:'FREE',outcome:null,leftover:-1,partner:-1,snatches:0,chainLinks:0,chainDepth:0,
+    teacher:{x:t.x,z:t.z,hx:1,hz:0,spd:0,mode:'home'},events:[]};
+}
+function moveTo(k,x,z,v,dt){
+  const dx=x-k.x,dz=z-k.z,d=hypot(dx,dz);
+  if(d<1e-4){k.spd=0;return 0}
+  const s=min(d,v*dt);k.x+=dx/d*s;k.z+=dz/d*s;
+  if(d>.03){k.hx=dx/d;k.hz=dz/d}
+  k.spd=s/dt;return d-s;
+}
+function faceTo(k,o){const dx=o.x-k.x,dz=o.z-k.z,d=hypot(dx,dz);if(d>1e-3){k.hx=dx/d;k.hz=dz/d}}
+function chooseTarget(W,c,avoid=-1){
+  if(c.kind==='duo'){
+    const b=W.kids[c.id===ID_DUO[0]?ID_DUO[1]:ID_DUO[0]];
+    if(b&&b.kind==='duo'&&isFree(b)&&!b.called&&b.id!==avoid)return b.id;
+  }
+  let best=-1,bs=1e9;
+  for(const k of W.kids){
+    if(k===c||k.kind==='player'||k.called||!isFree(k)||k.id===avoid)continue;
+    const n=chasers(W,k).length;
+    const s=dist(c,k)-k.pop*1.6+(k.kind==='star'?0:n*3.2)+(k.kind==='wall'?5:0)+W.R()*.8;
+    if(s<bs){bs=s;best=k.id}
+  }
+  return best;
+}
+// 連鎖: 組んだ子へ向かっていた子が狙いを失う → 次の白い子へ向き直る → そこへもっと遠くから向かっていた子が譲る → …
+function cascade(W,ids){
+  const K=W.kids;let queue=K.filter(c=>c.kind!=='player'&&c.mode==='chase'&&isFree(c)&&ids.includes(c.target));
+  const links=[];let gen=0;
+  while(queue.length&&gen<5){
+    gen++;const next=[];
+    for(const c of queue){
+      const old=c.target;c.target=-1;c.mode='wander';
+      const nt=chooseTarget(W,c,gen>1?old:-1);
+      if(nt<0){c.react=W.playT+.6;continue}
+      c.target=nt;c.mode='chase';
+      const t=K[nt],dc=dist(c,t);
+      links.push({from:c.id,to:nt,gen});
+      for(const d of chasers(W,t))if(d!==c&&!next.includes(d)&&dist(d,t)>dc+.4)next.push(d);
+    }
+    queue=next;
+  }
+  if(links.length){
+    W.chainLinks+=links.length;W.chainDepth=max(W.chainDepth,gen);
+    W.events.push({type:'chain',links,depth:gen});
+  }
+}
+function makePair(W,a,b,by){
+  const slot=W.lineup++;
+  for(const [k,o] of [[a,b],[b,a]]){k.hat='red';k.partner=o.id;k.target=-1;k.called=false;k.mode='toLine';k.slot=slot}
+  const [l,r]=a.x<=b.x?[a,b]:[b,a],sx=SLOT0+slot*SLOT_W;
+  l.lineX=sx-.34;r.lineX=sx+.34;
+  W.pairs.push({a:a.id,b:b.id,slot,by,t:W.t});
+  W.events.push({type:'pair',a:a.id,b:b.id,x:(a.x+b.x)/2,z:(a.z+b.z)/2,by,slot});
+  cascade(W,[a.id,b.id]);
+}
+// 呼ぶ: 入力で選ばれた子の状態で分岐する
+function call(W,id){
+  if(W.phase!=='play')return 'IGNORED';
+  const P=W.kids[ID_PLAYER];if(P.mode!=='player')return 'IGNORED';
+  const k=W.kids[id];
+  if(!k||k.kind==='player'||!isFree(k))return 'TAKEN';
+  if(W.called===id)return 'CALLING';
+  if(W.called>=0){const o=W.kids[W.called];o.called=false;o.mode='wander';o.react=W.playT+.5}
+  k.called=true;k.mode='called';k.target=-1;k.turnT=0;W.called=id;W.moveTo=null;W.playerState='CALLING';
+  W.events.push({type:'call',id,chased:chasers(W,k).length});
+  return 'CALLING';
+}
+// 入力: 床の上の座標 (x,z)。近くの白い帽子の子を必ず拾い、いなければそこへ歩く。
+function tapFloor(W,x,z){
+  if(W.phase!=='play'||W.kids[ID_PLAYER].mode!=='player')return {res:'IGNORED'};
+  let best=null,bd=PICK_M;
+  for(const k of W.kids){if(k.kind==='player'||!isFree(k))continue;const d=hypot(k.x-x,k.z-z);if(d<bd){bd=d;best=k}}
+  if(best)return {res:call(W,best.id),kid:best.id};
+  W.moveTo={x:clamp(x,ZONE.x0,ZONE.x1),z:clamp(z,ZONE.z0,ZONE.z1)};
+  return {res:'WALK'};
+}
+function wander(W,k,dt){
+  k.wT-=dt;
+  if(k.wT<=0){
+    if(k.kind==='wall'){k.wx=mix(WALL_BAND.x0,WALL_BAND.x1,W.R());k.wz=mix(-3.4,4,W.R())}
+    else{k.wx=clamp(k.x+(W.R()-.5)*4,ZONE.x0,ZONE.x1);k.wz=clamp(k.z+(W.R()-.5)*3,ZONE.z0,ZONE.z1)}
+    k.wT=1.4+W.R()*2.2;
+  }
+  if(moveTo(k,k.wx,k.wz,SPD.wander,dt)<.05)k.spd=0;
+}
+function separate(W){
+  const K=W.kids;
+  for(let i=0;i<K.length;i++)for(let j=i+1;j<K.length;j++){
+    const a=K[i],b=K[j];
+    if(a.mode==='sit'||b.mode==='sit'||a.mode==='toLine'||b.mode==='toLine'||a.mode==='gather'||b.mode==='gather')continue;
+    if(a.mode==='withTeacher'||b.mode==='withTeacher'||a.mode==='leftover'||b.mode==='leftover')continue;
+    const dx=b.x-a.x,dz=b.z-a.z,d=hypot(dx,dz);
+    if(d<SEP&&d>1e-4){const p=(SEP-d)/2;a.x-=dx/d*p;a.z-=dz/d*p;b.x+=dx/d*p;b.z+=dz/d*p}
+  }
+}
+function moveLine(k,dt){
+  if(k.mode==='toLine'){if(moveTo(k,k.lineX,LINE_Z,SPD.line,dt)<.03){k.mode='sit';k.hx=0;k.hz=1;k.spd=0}}
+  else if(k.mode==='sit')k.spd=0;
+}
+function step(W,dt){
+  W.t+=dt;
+  const K=W.kids,P=K[ID_PLAYER],T=W.teacher;
+  if(W.phase==='gather'){
+    let all=true;
+    for(const k of K){if(moveTo(k,k.sx,k.sz,SPD.gather,dt)>.08)all=false;else{k.hx=mix(k.hx,0,.1);k.hz=mix(k.hz,1,.1)}}
+    if(moveTo(T,TEACHER_HOME.x,TEACHER_HOME.z,SPD.gather,dt)<.05){T.hx=1;T.hz=0;T.spd=0}
+    if((W.t>=GATHER_MIN&&all)||W.t>9){
+      W.phase='play';W.playT=0;T.mode='home';
+      for(const k of K){k.mode=k.kind==='player'?'player':'wander';k.wT=W.R()*1.2}
+      W.events.push({type:'whistle'});
+    }
+    return;
+  }
+  for(const k of K)moveLine(k,dt);
+  if(W.phase==='play'){
+    W.playT+=dt;
+    // 1) 狙いを決める（反応の早い子から）
+    for(const c of K){
+      if(c.kind==='player'||!isFree(c)||c.called)continue;
+      if(c.mode==='chase'){const t=K[c.target];if(!t||!isFree(t)){c.target=-1;c.mode='wander';c.react=W.playT+.3}}
+      if(c.mode==='wander'&&W.playT>=c.react){const nt=chooseTarget(W,c);if(nt>=0){c.target=nt;c.mode='chase'}else c.react=W.playT+.5}
+    }
+    // 2) 動く
+    for(const k of K){
+      if(k.mode==='player'){
+        if(W.called>=0)moveTo(k,K[W.called].x,K[W.called].z,SPD.player,dt);
+        else if(W.moveTo){if(moveTo(k,W.moveTo.x,W.moveTo.z,SPD.player,dt)<.05)W.moveTo=null}
+        else k.spd=0;
+      }else if(k.mode==='called'){
+        if(k.turnT<TURN){k.turnT+=dt;k.spd=0;faceTo(k,P)}else moveTo(k,P.x,P.z,SPD.called,dt);
+      }else if(k.mode==='chase'){const t=K[k.target];moveTo(k,t.x,t.z,SPD.chase,dt)}
+      else if(k.mode==='wander')wander(W,k,dt);
+    }
+    separate(W);
+    // 3) 触れたら二人組（状態の判定で駆動）
+    if(W.called>=0){
+      const c=K[W.called];
+      if(isFree(c)&&dist(P,c)<TOUCH){W.partner=c.id;W.called=-1;makePair(W,P,c,'player');W.playerState='PAIRED';W.outcome='PAIRED'}
+    }
+    for(const c of K){
+      if(c.mode!=='chase'||!isFree(c))continue;
+      const t=K[c.target];
+      if(!t||!isFree(t)){c.target=-1;c.mode='wander';c.react=W.playT+.3;continue}
+      if(dist(c,t)<TOUCH){
+        const wasCalled=t.called;
+        if(wasCalled)W.called=-1;
+        makePair(W,c,t,'npc');
+        if(wasCalled){W.playerState='SNATCHED';W.snatches++;W.events.push({type:'snatch',kid:t.id,by:c.id})}
+      }
+    }
+    // 4) 奇数だから必ず1人余る
+    const free=K.filter(isFree);
+    if(free.length===1&&W.called<0){
+      const L=free[0];W.leftover=L.id;L.mode='leftover';L.target=-1;W.phase='leftover';W.leftT=0;
+      if(L.kind==='player'){W.playerState='TEACHER';W.outcome='TEACHER'}
+      W.events.push({type:'leftover',kid:L.id});
+    }
+  }else if(W.phase==='leftover'){
+    W.leftT+=dt;const L=K[W.leftover];
+    moveTo(L,T.x+.66,T.z,SPD.trudge,dt);
+    if(W.leftT>1.3){T.mode='run';moveTo(T,L.x-.66,L.z,SPD.teacher,dt)}else{faceTo(T,L);T.spd=0}
+    if(W.leftT>1.3&&dist(L,T)<.75){
+      L.hat='red';L.mode='withTeacher';L.spd=0;T.mode='with';T.spd=0;W.phase='done';W.doneT=0;
+      W.events.push({type:'teacher',kid:L.id});
+    }
+  }else if(W.phase==='done'){
+    W.doneT+=dt;
+  }
+}
+
+// ===================== 描画（Three.js 真3D） =====================
+const canvas=document.getElementById('gym');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.05;
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0xe9dcc4);
+scene.fog=new THREE.Fog(0xe9dcc4,34,70);
+const camera=new THREE.PerspectiveCamera(40,1194/834,.1,120);
+const pmrem=new THREE.PMREMGenerator(renderer);
+scene.environment=pmrem.fromScene(new RoomEnvironment(),.04).texture;
+
+scene.add(new THREE.HemisphereLight(0xfff4e0,0x8a6a48,.55));
+const sun=new THREE.DirectionalLight(0xfff1d6,2.4);
+sun.position.set(6,16,9);sun.target.position.set(0,0,-1);
+sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);
+Object.assign(sun.shadow.camera,{left:-16,right:16,top:12,bottom:-12,near:1,far:44});
+sun.shadow.bias=-.0004;sun.shadow.normalBias=.02;
+scene.add(sun,sun.target);
+const fill=new THREE.DirectionalLight(0xdfe8ff,.5);fill.position.set(-10,8,-6);scene.add(fill);
+
+const std=(c,r=.7,m=0,o={})=>new THREE.MeshStandardMaterial(Object.assign({color:c,roughness:r,metalness:m},o));
+function mesh(geo,mat,cast=true,recv=false){const m=new THREE.Mesh(geo,mat);m.castShadow=cast;m.receiveShadow=recv;return m}
+function box(w,h,d,mat,x,y,z,parent=scene,cast=true){const m=mesh(new THREE.BoxGeometry(w,h,d),mat,cast,true);m.position.set(x,y,z);parent.add(m);return m}
+
+// ---- 床（板張り＋コートライン） ----
+function floorTexture(){
+  const c=document.createElement('canvas');c.width=2048;c.height=1260;
+  const g=c.getContext('2d'),R=rng(9),rowH=13;
+  for(let y=0;y<c.height;y+=rowH){
+    let x=-R()*220;
+    while(x<c.width){
+      const L=170+R()*280;
+      g.fillStyle=`hsl(${27+R()*8},${46+R()*10}%,${57+R()*9}%)`;g.fillRect(x,y,L,rowH);
+      g.fillStyle='rgba(90,50,20,.28)';g.fillRect(x,y,1.6,rowH);x+=L;
+    }
+    g.fillStyle='rgba(70,40,18,.2)';g.fillRect(0,y,c.width,1);
+  }
+  const px=m=>(m+13)*c.width/26,pz=m=>(m+8)*c.height/16,s=c.width/26;
+  function rect(x0,z0,x1,z1,col,w){g.strokeStyle=col;g.lineWidth=w*s;g.strokeRect(px(x0),pz(z0),px(x1)-px(x0),pz(z1)-pz(z0))}
+  function ln(x0,z0,x1,z1,col,w){g.strokeStyle=col;g.lineWidth=w*s;g.beginPath();g.moveTo(px(x0),pz(z0));g.lineTo(px(x1),pz(z1));g.stroke()}
+  rect(-11.5,-6.9,11.5,6.9,'#c8322b',.06);ln(0,-6.9,0,6.9,'#c8322b',.06);
+  g.beginPath();g.arc(px(0),pz(0),1.8*s,0,TAU);g.stroke();
+  rect(-11.5,-2.45,-5.7,2.45,'#c8322b',.06);rect(5.7,-2.45,11.5,2.45,'#c8322b',.06);
+  rect(-9,-4.5,9,4.5,'#f6f3ea',.06);ln(-3,-4.5,-3,4.5,'#f6f3ea',.05);ln(3,-4.5,3,4.5,'#f6f3ea',.05);
+  rect(-6.7,-3.05,6.7,3.05,'#3e9a5a',.04);
+  ln(-7.4,LINE_Z+.5,7.4,LINE_Z+.5,'#f2c230',.1);
+  const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=renderer.capabilities.getMaxAnisotropy();
+  return t;
+}
+const floor=mesh(new THREE.PlaneGeometry(26,16),new THREE.MeshPhysicalMaterial({map:floorTexture(),roughness:.42,clearcoat:.55,clearcoatRoughness:.25}),false,true);
+floor.rotation.x=-PI/2;scene.add(floor);
+const under=mesh(new THREE.BoxGeometry(26.6,.4,16.6),std(0x8a6440,.9),false,true);under.position.y=-.205;scene.add(under);
+
+// ---- 壁（内向きの面だけ。外からのカメラには壁が透ける） ----
+const wallMat=std(0xf1e6cf,.9),woodMat=std(0xb98250,.6),woodDark=std(0x7d5634,.6);
+function wall(w,h,x,y,z,ry){const m=mesh(new THREE.PlaneGeometry(w,h),wallMat,false,true);m.position.set(x,y,z);m.rotation.y=ry;scene.add(m);return m}
+wall(26,9,0,4.5,-8,0);wall(16,9,-13,4.5,0,PI/2);wall(16,9,13,4.5,0,-PI/2);wall(26,9,0,4.5,8,PI);
+box(26,1.5,.08,woodMat,0,.75,-7.96);box(.08,1.5,16,woodMat,12.96,.75,0);box(.08,1.5,16,woodMat,-12.96,.75,0);
+for(let i=0;i<13;i++)box(.05,1.4,.1,woodDark,-12+i*2,.75,-7.9,scene,false);
+const winMat=std(0xbfe6ff,.2,0,{emissive:0x9fd4ff,emissiveIntensity:.9});
+for(let i=0;i<7;i++){box(2.3,1.5,.06,winMat,-9.6+i*3.2,6.6,-7.96,scene,false);box(2.5,.12,.2,woodDark,-9.6+i*3.2,5.8,-7.92,scene,false)}
+for(let i=0;i<4;i++){const w=box(.06,1.5,2.3,winMat,12.96,6.6,-5.4+i*3.4,scene,false)}
+// 入口のとびら（新しい子はここから入ってくる）
+box(.12,2.6,1.9,std(0x5c87a8,.5,.2),12.94,1.3,DOOR.z);box(.06,2.4,1.7,std(0xfff6d8,.4,0,{emissive:0xfff0c0,emissiveIntensity:.6}),12.9,1.25,DOOR.z,scene,false);
+// ---- ステージ（左の壁） ----
+const stageMat=std(0xa8733f,.55);
+box(2.6,1.1,12,stageMat,-11.7,.55,0);
+box(.08,1.0,12,woodDark,-10.38,.55,0,scene,false);
+for(const z of [-6.6,6.6]){box(2.6,.28,1.0,stageMat,-11.2,.14,z);box(2.6,.56,.7,stageMat,-11.4,.28,z*.98+(z>0?-.35:.35)*0)}
+const curtainMat=std(0xa3242c,.85);
+for(let i=0;i<40;i++){const c=mesh(new THREE.CylinderGeometry(.16,.18,4.3,10),curtainMat);c.position.set(-12.5+(i%2)*.12,3.25,-5.85+i*.3);scene.add(c)}
+box(.5,.6,13,std(0x7c1b22,.8),-12.2,5.6,0);
+box(.4,5.8,.5,woodDark,-10.4,2.9,-6.3);box(.4,5.8,.5,woodDark,-10.4,2.9,6.3);box(.4,.5,13.1,woodDark,-10.4,5.9,0);
+// ---- バスケットゴール（右の壁） ----
+const white=std(0xffffff,.4),red=std(0xd8392f,.5);
+box(.08,1.05,1.8,white,12.3,3.6,0);box(.1,.04,.6,red,12.25,3.3,0,scene,false);box(.1,.45,.04,red,12.25,3.5,-.3,scene,false);box(.1,.45,.04,red,12.25,3.5,.3,scene,false);
+box(.6,.12,.12,std(0x666666,.4,.6),12.65,3.6,0);
+const rim=mesh(new THREE.TorusGeometry(.23,.018,8,24),std(0xff6a1a,.4,.4));rim.rotation.x=PI/2;rim.position.set(11.98,3.05,0);scene.add(rim);
+const net=mesh(new THREE.CylinderGeometry(.23,.14,.42,12,3,true),new THREE.MeshStandardMaterial({color:0xffffff,wireframe:true}),false);net.position.set(11.98,2.83,0);scene.add(net);
+// ---- ボールかご ----
+box(1.2,.05,.8,std(0x888888,.4,.7),10.2,.62,-5.8);
+for(let i=0;i<4;i++)box(.04,.6,.04,std(0x888888,.4,.7),10.2+(i&1?.58:-.58),.31,-5.8+(i&2?.38:-.38));
+const ballMat=std(0xf4f0e4,.5);
+for(let i=0;i<8;i++){const b=mesh(new THREE.SphereGeometry(.2,16,12),i%3?ballMat:std(0x3f6fd1,.5));b.position.set(9.8+(i%4)*.27,.85+(i>3?.18:0),-5.95+(i>3?.25:0)+(i%2)*.1);scene.add(b)}
+// ---- 得点板（段階ランプ3つ＋連鎖の星24こ） ----
+box(4.2,1.7,.16,std(0x1f2f29,.6),3.6,5.0,-7.9);
+const lampOff=std(0x3a4a44,.5),stageLamps=[],starLamps=[];
+for(let i=0;i<3;i++){const m=mesh(new THREE.SphereGeometry(.2,18,12),lampOff.clone(),false);m.position.set(2.4+i*1.2,5.45,-7.78);scene.add(m);stageLamps.push(m)}
+const starGeo=new THREE.OctahedronGeometry(.085);
+for(let i=0;i<STAR_LAMPS;i++){const m=mesh(starGeo,lampOff.clone(),false);m.position.set(2.05+(i%12)*.28,4.78-Math.floor(i/12)*.3,-7.78);scene.add(m);starLamps.push(m)}
+// ---- 帽子かけ（自分が組めた回数がたまる） ----
+box(3.2,.3,.1,woodMat,-4,2.55,-7.9);
+const rackHats=[];
+for(let i=0;i<RACK_PEGS;i++){
+  const peg=mesh(new THREE.CylinderGeometry(.04,.04,.28,8),woodDark);peg.rotation.x=PI/2;peg.position.set(-5+i*1,2.5,-7.72);scene.add(peg);
+  const h=new THREE.Group();h.position.set(-5+i*1,2.42,-7.62);h.rotation.x=.5;
+  const cap=mesh(new THREE.SphereGeometry(.24,18,10,0,TAU,0,PI/2),std(0xe5463b,.75));cap.scale.y=.8;h.add(cap);
+  const brim=mesh(new THREE.CylinderGeometry(.29,.29,.02,18,1,false,-PI/2,PI),std(0xe5463b,.75));h.add(brim);
+  h.visible=false;h.scale.setScalar(.001);scene.add(h);rackHats.push(h);
+}
+
+// ===================== 子どもと先生（プリミティブで組んだ3Dの人形） =====================
+const skinMat=std(0xf6cfae,.72),shirtMat=std(0xfbfbf7,.85),shortsMat=std(0x24366e,.7),shoeMat=std(0xf4f4f4,.55),eyeMat=std(0x2a2220,.35),cheekMat=std(0xf59a9a,.9);
+const HAIR=[0x2b2018,0x3b2616,0x1d1a1c,0x5a3a22,0x2b2018];
+const ZEK=[0xffd23f,0x8ad1ff,0x9be08b,0xffa8d0,0xffb36b,0xc6a8ff,0x7ee0d2,0xff8c8c,0xffa8d0,0xa0c4ff,0xd8f07a,0xffd700,0x9fe3ff,0xffc4a0,0xb8e986];
+const G_={
+  cap:new THREE.SphereGeometry(.262,22,12,0,TAU,0,PI/2),
+  brim:new THREE.CylinderGeometry(.33,.33,.022,22,1,false,-PI/2,PI),
+  band:new THREE.CylinderGeometry(.262,.262,.05,22,1,true),
+  head:new THREE.SphereGeometry(.24,24,18),
+  hair:new THREE.SphereGeometry(.25,22,16,0,TAU,0,PI*.58),
+  eye:new THREE.SphereGeometry(.033,10,8),
+  cheek:new THREE.SphereGeometry(.042,10,8),
+  mouth:new THREE.TorusGeometry(.045,.012,6,14,PI),
+  torso:new THREE.CapsuleGeometry(.17,.2,6,14),
+  shorts:new THREE.CylinderGeometry(.17,.185,.17,14),
+  zek:new THREE.BoxGeometry(.17,.12,.02),
+  upper:new THREE.CapsuleGeometry(.055,.2,4,10),
+  sleeve:new THREE.CylinderGeometry(.075,.07,.11,10),
+  hand:new THREE.SphereGeometry(.058,10,8),
+  thigh:new THREE.CapsuleGeometry(.068,.15,4,10),
+  shin:new THREE.CapsuleGeometry(.06,.15,4,10),
+  shoe:new THREE.BoxGeometry(.12,.075,.21),
+};
+function makeFigure(o){
+  const g=new THREE.Group(),body=new THREE.Group();g.add(body);
+  const hipY=.55;body.position.y=hipY;
+  const pants=o.pants||shortsMat,top=o.shirt||shirtMat;
+  const shorts=mesh(G_.shorts,pants);shorts.position.y=.02;body.add(shorts);
+  const torso=mesh(G_.torso,top);torso.position.y=.25;torso.scale.set(1,1,.82);body.add(torso);
+  const zek=mesh(G_.zek,o.zek);zek.position.set(0,.27,.142);body.add(zek);
+  const head=new THREE.Group();head.position.y=.6;body.add(head);
+  head.add(mesh(G_.head,skinMat));
+  const hair=mesh(G_.hair,o.hair);hair.rotation.x=-.42;head.add(hair);
+  const eyes=[];for(const s of [-1,1]){const e=mesh(G_.eye,eyeMat,false);e.position.set(s*.085,.02,.212);head.add(e);eyes.push(e);
+    const c=mesh(G_.cheek,cheekMat,false);c.position.set(s*.14,-.055,.178);c.scale.z=.4;head.add(c)}
+  const mouth=mesh(G_.mouth,eyeMat,false);mouth.rotation.z=PI;mouth.position.set(0,-.065,.228);head.add(mouth);
+  const hatG=new THREE.Group();hatG.position.y=.1;head.add(hatG);
+  const hatMat=std(o.hat||0xfafafa,.78);
+  const cap=mesh(G_.cap,hatMat);cap.scale.y=.84;hatG.add(cap);
+  const brim=mesh(G_.brim,hatMat);brim.position.set(0,.0,.0);hatG.add(brim);
+  const band=mesh(G_.band,hatMat);band.position.y=.0;hatG.add(band);
+  const arms=[];
+  for(const s of [1,-1]){
+    const sh=new THREE.Group();sh.position.set(s*.205,.4,0);body.add(sh);
+    const up=mesh(G_.upper,o.longSleeve?top:skinMat);up.position.y=-.15;sh.add(up);
+    const sl=mesh(G_.sleeve,top);sl.position.y=-.04;sh.add(sl);
+    const hd=mesh(G_.hand,skinMat);hd.position.y=-.3;sh.add(hd);
+    arms.push(sh);
+  }
+  const legs=[];
+  for(const s of [1,-1]){
+    const hip=new THREE.Group();hip.position.set(s*.088,0,0);body.add(hip);
+    const th=mesh(G_.thigh,o.longPants?pants:skinMat);th.position.y=-.13;hip.add(th);
+    const knee=new THREE.Group();knee.position.y=-.26;hip.add(knee);
+    const sn=mesh(G_.shin,o.longPants?pants:skinMat);sn.position.y=-.12;knee.add(sn);
+    const sh=mesh(G_.shoe,shoeMat);sh.position.set(0,-.255,.035);knee.add(sh);
+    legs.push({hip,knee});
+  }
+  g.scale.setScalar(o.scale||1);
+  return {g,body,head,hatG,hatMat,mouth,eyes,arms,legs,hipY,zek};
+}
+// 姿勢: 歩き・体育座り・振り向き・手招き・トボトボ・ばんざい
+function pose(f,s,t){
+  const a=clamp(s.spd/1.4,0,1.2)*(s.amp||.55),ph=s.ph;
+  const sit=s.sit||0;
+  const hipW=[sin(ph)*a,-sin(ph)*a],kneeW=[max(0,-sin(ph))*a*1.3,max(0,sin(ph))*a*1.3];
+  for(let i=0;i<2;i++){
+    f.legs[i].hip.rotation.x=mix(-hipW[i],-2.09,sit);
+    f.legs[i].knee.rotation.x=mix(kneeW[i],1.79,sit);
+  }
+  f.body.position.y=mix(f.hipY+abs(sin(ph))*.035*a/.55,.1,sit)+(s.hop||0);
+  f.body.rotation.x=mix(s.lean||0,.08,sit);
+  f.body.rotation.z=(s.sway||0)*sin(ph*.5);
+  for(let i=0;i<2;i++){
+    const arm=f.arms[i],side=i===0?1:-1;
+    let rx=sin(ph)*a*.9*(i?1:-1),rz=side*.08;
+    rx=mix(rx,-.75,sit);rz=mix(rz,-side*.22,sit);
+    if(s.hold===side){rz=side*.55;rx=-.2}
+    if(s.raise===side){rx=-2.75+sin(t*12)*.18;rz=side*.15}
+    if(s.both){rx=-2.9+sin(t*9+i)*.15;rz=side*.3}
+    if(s.flail){rx=sin(t*15+i*PI)*1.3;rz=side*.5}
+    arm.rotation.x=rx;arm.rotation.z=rz;
+  }
+  f.head.rotation.x=mix(s.headDown||0,-.05,sit);
+  f.head.rotation.z=s.tilt||0;
+  const ey=s.eyeFlat?.25:1;f.eyes[0].scale.y=f.eyes[1].scale.y=ey;
+  f.mouth.scale.set(s.mouthW||1,s.mouthH||1,1);
+}
+
+const kidVis=[];
+const ringVS=`varying vec2 vP;void main(){vP=position.xy;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`;
+const ringFS=`uniform vec3 uColor;uniform float uFill;uniform float uDir;uniform float uAlpha;varying vec2 vP;
+void main(){float a=atan(vP.y,vP.x);float d=abs(mod(a-uDir+3.14159265,6.2831853)-3.14159265);
+if(d<(1.-uFill)*3.14159265)discard;float r=length(vP);float edge=smoothstep(.48,.5,r)*(1.-smoothstep(.58,.6,r));
+gl_FragColor=vec4(uColor,uAlpha*edge);}`;
+const ringGeo=new THREE.RingGeometry(.47,.61,64,1);
+const ringsG=new THREE.Group();scene.add(ringsG);
+for(let i=0;i<MAX_KIDS;i++){
+  const f=makeFigure({hair:std(HAIR[i%5],.6),zek:std(ZEK[i],.6),scale:i===ID_STAR?1.06:i===ID_WALL?.94:1+((i*37)%7-3)*.012});
+  if(i===ID_STAR){const tuft=mesh(new THREE.ConeGeometry(.06,.18,8),f.head.children[1].material);tuft.position.set(.05,.27,-.05);tuft.rotation.z=-.5;f.head.add(tuft)}
+  scene.add(f.g);
+  const mat=new THREE.ShaderMaterial({vertexShader:ringVS,fragmentShader:ringFS,transparent:true,depthWrite:false,
+    uniforms:{uColor:{value:new THREE.Color(1,1,1)},uFill:{value:1},uDir:{value:0},uAlpha:{value:0}}});
+  const ring=new THREE.Mesh(ringGeo,mat);ring.rotation.x=-PI/2;ring.renderOrder=2;ringsG.add(ring);
+  kidVis.push({f,ring,mat,yaw:0,ph:i,sit:0,hat:'white',flipT:9,fill:1,alpha:0,col:new THREE.Color(1,1,1),hop:0,mood:0,dizzy:0});
+}
+// 自分の目印（頭の上の黄色い三角）
+const marker=mesh(new THREE.ConeGeometry(.17,.32,4),std(0xffd23f,.4,0,{emissive:0xffb800,emissiveIntensity:.5}),false);
+marker.rotation.x=PI;scene.add(marker);
+// 先生（ジャージ・笛・大きな赤い帽子）
+const jersey=std(0x2c62c9,.6),jerseyPants=std(0x1f3f8e,.65);
+const teacher=makeFigure({shirt:jersey,pants:jerseyPants,longSleeve:true,longPants:true,hair:std(0x241a14,.6),zek:std(0xffffff,.5),hat:0xe5463b,scale:1.42});
+teacher.zek.scale.set(.5,.5,1);
+const whistle=mesh(new THREE.CylinderGeometry(.035,.035,.09,10),std(0xd8d8d8,.25,.9));whistle.rotation.z=PI/2;whistle.position.set(.05,.3,.17);teacher.body.add(whistle);
+const lanyard=mesh(new THREE.TorusGeometry(.13,.008,6,20,PI),std(0xff5a3a,.6),false);lanyard.rotation.z=PI;lanyard.position.set(0,.43,.11);lanyard.rotation.x=-.3;teacher.body.add(lanyard);
+scene.add(teacher.g);
+const tVis={yaw:PI/2,ph:0,hatS:1,hatV:0};
+// 呼んでいる線（自分から呼んだ子へ点々）
+const dotsN=16,dots=new THREE.InstancedMesh(new THREE.SphereGeometry(.06,8,6),std(0x58b8ff,.4,0,{emissive:0x2a8cff,emissiveIntensity:.6}),dotsN);
+dots.castShadow=false;scene.add(dots);
+// 紙吹雪
+const CONF=260,conf=new THREE.InstancedMesh(new THREE.PlaneGeometry(.09,.13),new THREE.MeshStandardMaterial({side:THREE.DoubleSide,roughness:.6}),CONF);
+conf.castShadow=false;scene.add(conf);
+const confP=[];for(let i=0;i<CONF;i++){confP.push({x:0,y:-9,z:0,vx:0,vy:0,vz:0,r:0,vr:0,life:0});conf.setColorAt(i,new THREE.Color(i%3?0xe5463b:i%2?0xffffff:0xffd23f))}
+let confI=0;
+function burst(x,y,z,n,pow=3){for(let i=0;i<n;i++){const p=confP[confI++%CONF];const a=Math.random()*TAU,u=Math.random();
+  Object.assign(p,{x,y,z,vx:cos(a)*u*pow*.5,vy:pow*(.7+Math.random()*.6),vz:sin(a)*u*pow*.5,r:Math.random()*TAU,vr:(Math.random()-.5)*14,life:2.6})}}
+// 輪のはじけ・連鎖の弧・目が回る星
+const fx=[];
+function ringPop(x,z,color){const m=mesh(new THREE.TorusGeometry(.5,.05,8,40),new THREE.MeshBasicMaterial({color,transparent:true}),false);m.rotation.x=PI/2;m.position.set(x,.08,z);scene.add(m);fx.push({m,t:0,d:.7,kind:'pop'})}
+const arcMat=new THREE.MeshBasicMaterial({color:0xff9a2e,transparent:true,opacity:0});
+function chainArc(a,b,gen){
+  const h=1.2+gen*.35,mid=new THREE.Vector3((a.x+b.x)/2,h,(a.z+b.z)/2);
+  const cv=new THREE.QuadraticBezierCurve3(new THREE.Vector3(a.x,1.5,a.z),mid,new THREE.Vector3(b.x,1.6,b.z));
+  const m=new THREE.Mesh(new THREE.TubeGeometry(cv,24,.045+gen*.012,6),arcMat.clone());scene.add(m);
+  fx.push({m,t:-(gen-1)*.28,d:1.4,kind:'arc'});
+}
+const dizzy=new THREE.Group();for(let i=0;i<3;i++){const s=mesh(new THREE.OctahedronGeometry(.07),std(0xffd23f,.4,0,{emissive:0xffc400,emissiveIntensity:.8}),false);dizzy.add(s)}
+dizzy.visible=false;scene.add(dizzy);
+const tapMark=mesh(new THREE.RingGeometry(.2,.28,32),new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:0,depthWrite:false}),false);
+tapMark.rotation.x=-PI/2;tapMark.position.y=.02;scene.add(tapMark);let tapT=9;
+
+// ===================== 音（WebAudio で合成、外部ファイルなし） =====================
+const AU={ctx:null,master:null};
+function unlockAudio(){
+  if(AU.ctx){if(AU.ctx.state==='suspended')AU.ctx.resume();return}
+  const C=window.AudioContext||window.webkitAudioContext;if(!C)return;
+  AU.ctx=new C();AU.master=AU.ctx.createGain();AU.master.gain.value=.55;AU.master.connect(AU.ctx.destination);
+}
+function tone(type,f0,f1,dur,vol=.3,delay=0,vib=0){
+  const c=AU.ctx;if(!c)return;const t=c.currentTime+delay;
+  const o=c.createOscillator(),g=c.createGain();o.type=type;
+  o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(max(20,f1),t+dur);
+  if(vib){const l=c.createOscillator(),lg=c.createGain();l.frequency.value=vib;lg.gain.value=f0*.04;l.connect(lg);lg.connect(o.frequency);l.start(t);l.stop(t+dur)}
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(vol,t+.015);g.gain.exponentialRampToValueAtTime(.0008,t+dur);
+  o.connect(g);g.connect(AU.master);o.start(t);o.stop(t+dur+.02);
+}
+const SND={
+  whistle(){tone('sine',2650,2700,.16,.22,0,30);tone('sine',2650,2750,.55,.24,.2,32)},
+  call(){tone('sine',620,880,.18,.25);tone('sine',880,990,.12,.15,.12)},
+  pair(byMe){tone('triangle',784,784,.16,.3);tone('triangle',1047,1047,.26,.3,.09);if(byMe)tone('triangle',1319,1319,.35,.25,.18)},
+  snatch(){tone('sine',420,140,.5,.3,0,9)},
+  chain(g){tone('square',700*Math.pow(2,g/5),900*Math.pow(2,g/5),.1,.06,.28*(g-1))},
+  trudge(){tone('sine',880,260,1.8,.18,0,5)},
+  teacher(){[523,659,784,1047].forEach((f,i)=>tone('triangle',f,f,.3,.22,i*.11))},
+  walk(){tone('sine',320,260,.06,.05)},
+};
+
+// ===================== ゲーム（段階と、段階をまたいで溜まるもの） =====================
+const G={stage:0,round:0,W:null,phase:'play',results:[null,null,null],rack:[],teacherHat:1,chainStars:0,inputs:[],finalT:0};
+function startStage(si){
+  const W0=G.W;
+  const prev=W0?{kids:W0.kids.map(k=>({x:k.x,z:k.z})),teacher:{x:W0.teacher.x,z:W0.teacher.z}}:null;
+  G.stage=si;G.W=makeWorld(si,7500+si*31+G.round*977,prev);G.phase='play';
+  updateHud();
+}
+function resetGame(){
+  G.round++;G.W=null;G.results=[null,null,null];G.rack=[];G.teacherHat=1;G.chainStars=0;G.inputs=[];G.finalT=0;
+  for(const h of rackHats){h.visible=false;h.scale.setScalar(.001)}
+  startStage(0);again.hidden=true;
+}
+const hudDots=[...document.querySelectorAll('.dot')],again=document.getElementById('again');
+function updateHud(){hudDots.forEach((d,i)=>{d.className='dot'+(G.results[i]==='PAIRED'?' pair':G.results[i]==='TEACHER'?' teach':i===G.stage&&G.phase!=='final'?' now':'')})}
+function handleEvents(W){
+  for(const e of W.events.splice(0)){
+    const K=W.kids;
+    if(e.type==='whistle'){SND.whistle();tVis.whistleT=0}
+    else if(e.type==='call'){SND.call();kidVis[e.id].hop=1}
+    else if(e.type==='pair'){
+      const me=e.by==='player';SND.pair(me);ringPop(e.x,e.z,me?0xffd23f:0xe5463b);burst(e.x,1.6,e.z,me?46:16,me?3.4:2.4);
+      if(me){const slot=G.rack.length;if(slot<RACK_PEGS){G.rack.push(e.b);const h=rackHats[slot];h.visible=true;h.scale.setScalar(.001);h.userData.t=0}}
+    }
+    else if(e.type==='snatch'){SND.snatch();kidVis[ID_PLAYER].dizzy=1.6}
+    else if(e.type==='chain'){
+      G.chainStars+=e.links.length;
+      for(const l of e.links){chainArc(K[l.from],K[l.to],l.gen);SND.chain(l.gen)}
+    }
+    else if(e.type==='leftover'){SND.trudge()}
+    else if(e.type==='teacher'){
+      SND.teacher();G.teacherHat+=HAT_GROW;tVis.hatV+=3.2;
+      const L=K[e.kid];burst((L.x+W.teacher.x)/2,2.4,L.z,70,3.6);
+      G.results[W.si]=W.outcome;updateHud();
+    }
+  }
+}
+
+// ===================== カメラ（ドラッグで回転、2本指で寄り引き） =====================
+const cam={tx:-1.1,tz:-.5,r:19.6,yaw:0,pitch:.84,uYaw:0,uPitch:.84,zoom:1,lastDrag:-99,fov:40};
+function resize(){
+  const w=canvas.clientWidth||innerWidth,h=canvas.clientHeight||innerHeight;
+  renderer.setPixelRatio(min(devicePixelRatio||1,2));renderer.setSize(w,h,false);
+  camera.aspect=w/h;camera.updateProjectionMatrix();
+}
+addEventListener('resize',resize);
+function updateCamera(dt,now){
+  const W=G.W,K=W.kids,P=K[ID_PLAYER],T=W.teacher;
+  let ax=-1.1,az=-.5,ar=19.6;
+  if(G.phase==='final'){ax=-2.8;az=-1.8;ar=19}
+  else if(W.phase==='leftover'||(W.phase==='done'&&W.leftover>=0)){const L=K[W.leftover];ax=(L.x+T.x)/2;az=(L.z+T.z)/2-.6;ar=11.5}
+  else if(W.called>=0){const c=K[W.called];ax=((P.x+c.x)/2)*.4-.7;az=((P.z+c.z)/2)*.4-.5;ar=17.4}
+  const aspectK=max(1,1.45/camera.aspect);
+  cam.tx=damp(cam.tx,ax,2.2,dt);cam.tz=damp(cam.tz,az,2.2,dt);cam.r=damp(cam.r,ar*aspectK,1.8,dt);
+  if(now-cam.lastDrag>5){cam.uYaw=damp(cam.uYaw,G.phase==='final'?sin(now*.25)*.5:0,.5,dt);cam.uPitch=damp(cam.uPitch,.84,.5,dt)}
+  cam.yaw=damp(cam.yaw,cam.uYaw,10,dt);cam.pitch=damp(cam.pitch,cam.uPitch,10,dt);
+  const r=cam.r*cam.zoom,cp=cos(cam.pitch);
+  camera.position.set(cam.tx+r*sin(cam.yaw)*cp,r*sin(cam.pitch),cam.tz+r*cos(cam.yaw)*cp);
+  camera.lookAt(cam.tx,.6,cam.tz);
+}
+
+// ===================== 入力（タップ＝呼ぶ／歩く、ドラッグ＝視点） =====================
+const ptrs=new Map();let pinch0=0,zoom0=1;
+const v3=new THREE.Vector3(),ray=new THREE.Raycaster(),ndc=new THREE.Vector2(),floorPlane=new THREE.Plane(new THREE.Vector3(0,1,0),0);
+function pinchDist(){const a=[...ptrs.values()];return hypot(a[0].x-a[1].x,a[0].y-a[1].y)}
+canvas.addEventListener('pointerdown',e=>{
+  e.preventDefault();unlockAudio();canvas.setPointerCapture(e.pointerId);
+  ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY,x0:e.clientX,y0:e.clientY,t0:performance.now(),moved:false});
+  if(ptrs.size===2){pinch0=pinchDist();zoom0=cam.zoom;for(const p of ptrs.values())p.moved=true}
+});
+canvas.addEventListener('pointermove',e=>{
+  const p=ptrs.get(e.pointerId);if(!p)return;
+  const dx=e.clientX-p.x,dy=e.clientY-p.y;p.x=e.clientX;p.y=e.clientY;
+  if(hypot(p.x-p.x0,p.y-p.y0)>12)p.moved=true;
+  if(ptrs.size===1&&p.moved){cam.uYaw=clamp(cam.uYaw-dx*.0055,-1.25,1.25);cam.uPitch=clamp(cam.uPitch+dy*.004,.42,1.32);cam.lastDrag=clock}
+  else if(ptrs.size===2&&pinch0>0){cam.zoom=clamp(zoom0*pinch0/max(20,pinchDist()),.5,1.4);cam.lastDrag=clock}
+});
+function endPtr(e,cancel){
+  const p=ptrs.get(e.pointerId);if(!p)return;
+  const single=ptrs.size===1;ptrs.delete(e.pointerId);
+  if(!cancel&&single&&!p.moved&&performance.now()-p.t0<700)onTap(e.clientX,e.clientY);
+}
+canvas.addEventListener('pointerup',e=>endPtr(e,false));
+canvas.addEventListener('pointercancel',e=>endPtr(e,true));
+function onTap(sx,sy){
+  const W=G.W;if(G.phase==='final'||W.phase!=='play')return;
+  const rect=canvas.getBoundingClientRect(),w=rect.width,h=rect.height;
+  let best=null,bd=PICK_PX*h/834;
+  for(const k of W.kids){
+    if(k.kind==='player'||!isFree(k))continue;
+    v3.set(k.x,.75,k.z).project(camera);
+    const d=hypot((v3.x*.5+.5)*w-(sx-rect.left),(-v3.y*.5+.5)*h-(sy-rect.top));
+    if(d<bd){bd=d;best=k}
+  }
+  let r;
+  if(best)r={res:call(W,best.id),kid:best.id};
+  else{
+    ndc.set((sx-rect.left)/w*2-1,-(sy-rect.top)/h*2+1);ray.setFromCamera(ndc,camera);
+    if(!ray.ray.intersectPlane(floorPlane,v3))return;
+    r=tapFloor(W,v3.x,v3.z);
+    if(r.res==='WALK'){tapMark.position.x=W.moveTo.x;tapMark.position.z=W.moveTo.z;tapT=0;SND.walk()}
+  }
+  G.inputs.push({sx:Math.round(sx),sy:Math.round(sy),t:+W.playT.toFixed(2),...r,state:W.playerState});
+  if(G.inputs.length>60)G.inputs.shift();
+}
+again.addEventListener('click',()=>{unlockAudio();resetGame()});
+
+// ===================== 毎フレームの見た目 =====================
+let clock=0;
+const WHITE=new THREE.Color(1,1,1),ORANGE=new THREE.Color(1,.5,.08),DEEP=new THREE.Color(1,.26,.04),SKY=new THREE.Color(.35,.75,1),YEL=new THREE.Color(1,.85,.2);
+const REDH=new THREE.Color(0xe5463b),WHITEH=new THREE.Color(0xfafafa);
+const lampRed=new THREE.Color(0xff4a3a),lampBlue=new THREE.Color(0x4f8bff),lampGold=new THREE.Color(0xffc400),lampWhite=new THREE.Color(0xffffff),black=new THREE.Color(0);
+function lerpAngle(a,b,t){const d=((b-a+PI)%TAU+TAU)%TAU-PI;return a+d*t}
+const localSide=(yaw,dx,dz)=>(dx*cos(yaw)-dz*sin(yaw))>0?1:-1;
+function drawKids(dt){
+  const W=G.W,K=W.kids,T=W.teacher,P=K[ID_PLAYER];
+  for(let i=0;i<MAX_KIDS;i++){
+    const v=kidVis[i],k=K[i],f=v.f;
+    if(!k){f.g.visible=false;v.ring.visible=false;continue}
+    f.g.visible=true;v.ring.visible=true;f.g.position.set(k.x,0,k.z);
+    let hx=k.hx,hz=k.hz;
+    if(k.mode==='sit'){hx=0;hz=1}
+    if(k.mode==='withTeacher'){hx=camera.position.x-k.x;hz=camera.position.z-k.z}
+    v.yaw=lerpAngle(v.yaw,atan2(hx,hz),1-exp(-dt*9));f.g.rotation.y=v.yaw;
+    const trudge=k.mode==='leftover';
+    v.ph+=k.spd*dt*(trudge?7.5:5.4);
+    v.sit=damp(v.sit,k.mode==='sit'?1:0,5,dt);
+    if(k.hat!==v.hat){v.hat=k.hat;v.flipT=0}
+    v.flipT+=dt;const u=clamp(v.flipT/.6);
+    f.hatG.position.y=.1+sin(u*PI)*.42;f.hatG.rotation.x=u<1?u*TAU:0;
+    f.hatMat.color.copy(k.hat==='red'?(u>=.5?REDH:WHITEH):(u>=.5?WHITEH:REDH));
+    const s={spd:k.spd,ph:v.ph,sit:v.sit,amp:.55};
+    v.hop=max(0,v.hop-dt*2.4);s.hop=sin(v.hop*PI)*.16;
+    if(k.mode==='called'&&k.turnT<TURN){s.hop+=sin(clamp(k.turnT/TURN)*PI)*.12;s.raise=1;s.mouthW=1.3;s.mouthH=1.5}
+    if(k.mode==='player'&&W.called>=0)s.raise=-1;
+    if(i===ID_PLAYER&&v.dizzy>0){v.dizzy-=dt;s.tilt=sin(clock*7)*.22;s.mouthW=.7;s.mouthH=.4}
+    if(k.mode==='toLine'&&k.partner>=0){const o=K[k.partner];s.hold=localSide(v.yaw,o.x-k.x,o.z-k.z)}
+    if(trudge){s.amp=.32;s.headDown=.4;s.lean=.14;s.sway=.16;s.eyeFlat=true;s.mouthW=.6;s.mouthH=.25}
+    if(k.mode==='withTeacher'){s.raise=localSide(v.yaw,T.x-k.x,T.z-k.z);s.hop+=W.doneT<2.6?max(0,sin(W.doneT*8))*.16:0;s.mouthW=1.5;s.mouthH=1.6}
+    if(k.mode==='sit'&&G.phase==='final'&&sin(clock*3+i*1.7)>.55){s.both=true;s.sit=v.sit*.7}
+    pose(f,s,clock);
+    // 足もとの輪: 白＝誰も向かっていない／オレンジに欠ける＝誰かが向かっている
+    let fillT=1,aT=0,col=WHITE,dir=v.mat.uniforms.uDir.value;
+    if(isFree(k)){
+      aT=.95;
+      if(k.kind==='player')col=YEL;
+      else if(k.called){col=SKY;aT=.7+.3*sin(clock*10)}
+      else{
+        const ch=chasers(W,k);
+        if(ch.length){let c=ch[0],d=dist(c,k);for(const o of ch){const e=dist(o,k);if(e<d){d=e;c=o}}
+          fillT=clamp((d-.5)/5.5,.1,.92);col=ch.length>1?DEEP:ORANGE;dir=atan2(-(c.z-k.z),c.x-k.x)}
+      }
+    }
+    v.fill=damp(v.fill,fillT,8,dt);v.alpha=damp(v.alpha,aT,9,dt);v.col.lerp(col,1-exp(-dt*10));
+    const U=v.mat.uniforms;U.uFill.value=v.fill;U.uDir.value=lerpAngle(U.uDir.value,dir,1-exp(-dt*12));U.uColor.value.copy(v.col);U.uAlpha.value=v.alpha;
+    v.ring.position.set(k.x,.016,k.z);v.ring.scale.setScalar(f.g.scale.x);v.ring.visible=v.alpha>.01;
+  }
+  const pv=kidVis[ID_PLAYER];
+  marker.position.set(P.x,(pv.sit>.5?1.45:2.05)+sin(clock*4)*.08,P.z);marker.rotation.y+=dt*2;
+  dizzy.visible=pv.dizzy>0;
+  if(dizzy.visible)dizzy.children.forEach((m,j)=>{const a=clock*6+j*TAU/3;m.position.set(P.x+cos(a)*.3,1.75,P.z+sin(a)*.3)});
+  if(W.called>=0){
+    const c=K[W.called];dots.count=dotsN;const M=new THREE.Matrix4();
+    for(let j=0;j<dotsN;j++){const q=(j+1)/(dotsN+1);M.makeTranslation(mix(P.x,c.x,q),.1+abs(sin(q*PI*3-clock*6))*.08,mix(P.z,c.z,q));dots.setMatrixAt(j,M)}
+    dots.instanceMatrix.needsUpdate=true;
+  }else dots.count=0;
+}
+function drawTeacher(dt){
+  const W=G.W,T=W.teacher,f=teacher;
+  f.g.position.set(T.x,0,T.z);
+  let hx=T.hx,hz=T.hz;
+  if(T.mode==='with'){hx=camera.position.x-T.x;hz=camera.position.z-T.z}
+  else if(T.mode==='home'&&T.spd<.05){hx=1;hz=-.15}
+  tVis.yaw=lerpAngle(tVis.yaw,atan2(hx,hz),1-exp(-dt*7));f.g.rotation.y=tVis.yaw;
+  tVis.ph+=T.spd*dt*4.4;
+  const s={spd:T.spd,ph:tVis.ph,amp:.6};
+  tVis.whistleT=(tVis.whistleT??9)+dt;
+  if(tVis.whistleT<.9){s.raise=-1;s.mouthW=.6;s.mouthH=1.4}
+  if(T.mode==='run'){s.flail=true;s.mouthW=1.3;s.mouthH=1.5}
+  if(T.mode==='with'&&W.leftover>=0){const L=W.kids[W.leftover];s.raise=localSide(tVis.yaw,L.x-T.x,L.z-T.z);s.hop=W.doneT<2.6?max(0,sin(W.doneT*8))*.2:0;s.mouthW=1.6;s.mouthH=1.6}
+  pose(f,s,clock);
+  const target=G.teacherHat;
+  tVis.hatV+=(target-tVis.hatS)*60*dt;tVis.hatV*=exp(-7*dt);tVis.hatS+=tVis.hatV*dt;
+  const hg=max(.3,tVis.hatS)-1;f.hatG.scale.set(1.12+hg*.25,1.12+hg*1.7,1.12+hg*.25);f.hatG.position.y=.12;
+}
+const M4=new THREE.Matrix4(),Q=new THREE.Quaternion(),E=new THREE.Euler(),S1=new THREE.Vector3(1,1,1),PV=new THREE.Vector3();
+function drawFx(dt){
+  for(let i=fx.length-1;i>=0;i--){
+    const e=fx[i];e.t+=dt;const u=e.t/e.d;
+    if(e.kind==='pop'){e.m.scale.setScalar(1+u*2.4);e.m.material.opacity=max(0,1-u)}
+    else if(e.kind==='arc'){e.m.material.opacity=u<0?0:u<.25?u*4*.9:max(0,(1-u)/.75)*.9}
+    if(u>=1){scene.remove(e.m);e.m.geometry.dispose();e.m.material.dispose();fx.splice(i,1)}
+  }
+  for(let i=0;i<CONF;i++){
+    const p=confP[i];
+    if(p.life>0){p.life-=dt;p.vy-=6*dt;p.vx*=exp(-dt*1.5);p.vz*=exp(-dt*1.5);p.vy=max(p.vy,-1.6);
+      p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;p.r+=p.vr*dt;if(p.y<.02){p.y=.02;p.vy=0;p.vr=0}}
+    else p.y=-9;
+    E.set(p.r,p.r*.7,p.r*.3);Q.setFromEuler(E);PV.set(p.x,p.y,p.z);M4.compose(PV,Q,S1);conf.setMatrixAt(i,M4);
+  }
+  conf.instanceMatrix.needsUpdate=true;
+  tapT+=dt;tapMark.material.opacity=max(0,.9-tapT*1.2);tapMark.scale.setScalar(1+tapT*1.5);
+  rackHats.forEach(h=>{if(!h.visible)return;h.userData.t=(h.userData.t||0)+dt;const u=clamp(h.userData.t/.55);h.scale.setScalar(max(.001,1+sin(u*PI)*.5*(1-u)-(1-u)*(1-u)*(u<1?1:0)))});
+  stageLamps.forEach((m,i)=>{const r=G.results[i];const c=r==='PAIRED'?lampRed:r==='TEACHER'?lampBlue:(i===G.stage&&G.phase!=='final')?lampWhite:black;
+    m.material.emissive.copy(c);m.material.emissiveIntensity=(i===G.stage&&!r)?.5+.5*sin(clock*5):1.2});
+  starLamps.forEach((m,i)=>{const on=i<G.chainStars;m.material.emissive.copy(on?lampGold:black);m.material.emissiveIntensity=on?1.4:0;m.rotation.y+=on?dt*2:0});
+}
+function flow(dt){
+  const W=G.W;
+  if(G.phase==='play'&&W.phase==='done'&&W.doneT>=DONE_T){
+    if(W.si<STAGES.length-1)startStage(W.si+1);
+    else{G.phase='final';G.finalT=0;updateHud();again.hidden=false;burst(-2,3,-5,90,4)}
+  }
+  if(G.phase==='final'){G.finalT+=dt;if(G.finalT%3.2<dt)burst(mix(-6,7,Math.random()),3.5,-5.5,30,3)}
+}
+let last=0,acc=0;const FDT=1/60;
+function frame(ms){
+  const t=ms*.001,dt=last?min(.1,t-last):0;last=t;clock+=dt;
+  acc+=dt;let n=0;
+  while(acc>=FDT&&n<8){step(G.W,FDT);handleEvents(G.W);acc-=FDT;n++}
+  if(n>=8)acc=0;
+  flow(dt);drawKids(dt);drawTeacher(dt);drawFx(dt);updateCamera(dt,clock);
+  renderer.render(scene,camera);
+  requestAnimationFrame(frame);
+}
+
+// ===================== 検証（入力値 → 発火条件 → 到達状態ID） =====================
+function runUntil(W,cond,maxT){let t=0;while(t<maxT){step(W,FDT);W.events.length=0;t+=FDT;if(cond(W))return true}return false}
+function verify(seed=7500){
+  const cases=[];
+  // ① 無操作
+  let W=makeWorld(0,seed,null);runUntil(W,w=>w.phase==='done',120);
+  cases.push({id:1,input:'無操作（タップなし）',cond:"free.length===1 && free[0].kind==='player' && W.called<0",
+    state:W.playerState,expect:'TEACHER',change:'自分の白い帽子が最後の1つになり、先生のそばへトボトボ歩いて先生と組む。自分は列に入らず、帽子かけは増えない。この段階でできる操作はもうない'});
+  // ② 白い輪の子の床座標をタップ
+  W=makeWorld(0,seed,null);runUntil(W,w=>w.phase==='play'&&w.playT>=.3,20);
+  let P=W.kids[ID_PLAYER],k=null;
+  for(const c of W.kids)if(c.kind!=='player'&&isFree(c)&&!chasers(W,c).length&&(!k||dist(c,P)<dist(k,P)))k=c;
+  const inB={x:+k.x.toFixed(2),z:+k.z.toFixed(2)};const rB=tapFloor(W,inB.x,inB.z);
+  runUntil(W,w=>['PAIRED','SNATCHED','TEACHER'].includes(w.playerState),60);
+  cases.push({id:2,input:`tapFloor(${inB.x}, ${inB.z})：白い輪の子#${k.id}（向かう子0人）`,pick:rB,
+    cond:"dist(P, called) < TOUCH && isFree(called)",state:W.playerState,expect:'PAIRED',
+    change:'自分と相手の帽子が赤へ裏返り、2人で奥の列へ歩いて座る。帽子かけに赤い帽子が1つ増え、自分はもうタップできない。余りはほかの子になる'});
+  // ③ オレンジの輪（向かう子が 0.75〜1.1 m）の子の床座標をタップ
+  let found=null,W3=null;
+  for(let s=seed;s<seed+60&&!found;s++){
+    W3=makeWorld(0,s,null);
+    runUntil(W3,w=>{
+      if(w.phase!=='play')return w.phase!=='gather';
+      const P=w.kids[ID_PLAYER];
+      for(const c of w.kids){
+        if(c.kind==='player'||!isFree(c)||c.called)continue;
+        const ch=chasers(w,c);
+        if(ch.length&&dist(ch[0],c)<1.1&&dist(ch[0],c)>.75&&dist(P,c)>2.5){found={kid:c.id,x:+c.x.toFixed(2),z:+c.z.toFixed(2),by:ch[0].id,seed:s};return true}
+      }
+      return false;
+    },60);
+  }
+  if(found){
+    const rC=tapFloor(W3,found.x,found.z);
+    runUntil(W3,w=>['PAIRED','SNATCHED'].includes(w.playerState),30);
+    cases.push({id:3,input:`tapFloor(${found.x}, ${found.z})：オレンジの輪の子#${found.kid}（#${found.by}が1.1 m以内から向かっている, seed ${found.seed}）`,pick:rC,
+      cond:"chaser.target === called.id && dist(chaser, called) < TOUCH（振り向きの0.45秒のあいだ）",state:W3.playerState,expect:'SNATCHED',
+      change:'呼んだ子は向かってきた子と組んで帽子が赤くなり列へ行く。自分の帽子は白いまま、黄色い輪も残り、次にできる操作は別の白い子をタップすること'});
+  }
+  const pass=cases.length===3&&cases.every(c=>c.state===c.expect)&&new Set(cases.map(c=>c.state)).size===3;
+  return {pass,cases};
+}
+function screenOf(id){
+  const k=G.W.kids[id];if(!k)return null;const r=canvas.getBoundingClientRect();
+  v3.set(k.x,.75,k.z).project(camera);return {x:r.left+(v3.x*.5+.5)*r.width,y:r.top+(-v3.y*.5+.5)*r.height};
+}
+window.__c75={state:G,get world(){return G.W},STAGES,verify,screenOf,isFree,
+  tap:(x,y)=>onTap(x,y),tapFloor:(x,z)=>tapFloor(G.W,x,z),call:id=>call(G.W,id),
+  chasers:id=>chasers(G.W,G.W.kids[id]).map(c=>c.id)};
+
+// ===================== 起動 =====================
+resize();
+startStage(0);
+updateCamera(1,0);
+renderer.compile(scene,camera);
+window.__c75.verifyResult=verify();
+console.log('[c75 verify]',window.__c75.verifyResult.pass,window.__c75.verifyResult.cases);
+requestAnimationFrame(frame);
+
+/* ===================== 入力値 → 発火条件 → 到達状態ID → 構造変化（verify() で検証） =====================
+  入力1: 無操作（タップなし。入力範囲の「最小＝何もしない」端）
+    発火条件: free.length===1 && free[0].kind==='player' && W.called<0
+    到達状態ID: 'TEACHER'（目標不成立。自動補正はしない）
+    構造変化: 自分の足もとの黄色い輪が消え、自分は先生のそばへトボトボ歩き、走ってきた先生と組む。
+              自分は列に入らず、帽子かけは増えない。段階ランプは青になる。この段階でできる操作はもうない。
+  入力2: tapFloor(x,z) で、誰も向かっていない白い輪の子の座標（verify では最寄りの子の座標）を指定
+    発火条件: dist(P, called) < TOUCH(0.62) && isFree(called)（振り向き 0.45 秒のあと、歩み寄って触れる）
+    到達状態ID: 'PAIRED'（目標成立）
+    構造変化: 2人の帽子が赤へ裏返り、2人で奥の壁ぎわの列に入って座る（lineup+1）。帽子かけに赤い帽子が1つ増える。
+              向かっていた子は連鎖で向き直る。自分はもうタップできず、余りはほかの子になる。
+  入力3: tapFloor(x,z) で、オレンジに欠けた輪の子（向かっている子が 0.75〜1.1 m）の座標を指定
+    発火条件: chaser.target===called.id && dist(chaser, called) < TOUCH を、自分が触れるより先に満たす
+    到達状態ID: 'SNATCHED'（目標不成立: 狙った子が先に取られる）
+    構造変化: 呼んだ子は向かってきた子と組んで帽子が赤くなり、列へ行く。自分の帽子は白いまま、黄色い輪も残る。
+              次にできる操作は、別の白い子をタップして呼び直すこと（そのまま何もしなければ入力1と同じく 'TEACHER'）。
+  連鎖（状態伝播 2段階以上）: 組んだ子の hat='red' → その子を target にしていた子が狙いを失う（第1段）→ chooseTarget で次の白い子へ向き直る
+    → 向き直った先へもっと遠くから向かっていた子が譲り、さらに別の子へ向き直る（第2段以降、最大5段）。向き直るたびに得点板の星が1つ灯る。
+  蓄積: 端の列（段階ごとに 3/5/7 組）、帽子かけの赤い帽子（最大3）、先生の帽子の大きさ（余りが出るたび +0.3）、得点板の星（最大24）。
+*/
+</script>
+</body>
+</html>
