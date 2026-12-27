@@ -1,0 +1,859 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,minimum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#3b2d23">
+<title>テーブルの あしを けずる</title>
+<style>
+*{box-sizing:border-box;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;position:fixed;inset:0;overflow:hidden;overscroll-behavior:none;background:#3b2d23}
+canvas{display:block;width:100%;height:100%;outline:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#again{position:fixed;right:max(26px,env(safe-area-inset-right));top:max(24px,env(safe-area-inset-top));width:92px;height:92px;padding:0;border:5px solid #fff7ea;border-radius:50%;background:radial-gradient(circle at 36% 30%,#ffd07a,#e27c2c 72%);box-shadow:0 6px 0 #9b4f1d,0 14px 26px #0007;cursor:pointer;z-index:2;animation:pop .5s cubic-bezier(.3,1.6,.5,1)}
+#again:active{transform:translateY(4px);box-shadow:0 2px 0 #9b4f1d,0 6px 14px #0006}
+#again[hidden]{display:none}
+#again i{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px 0 0 -22px;border:8px solid #fff;border-right-color:transparent;border-radius:50%;transform:rotate(-35deg)}
+#again i::after{content:'';position:absolute;right:-9px;top:-4px;width:0;height:0;border-left:11px solid transparent;border-right:11px solid transparent;border-top:15px solid #fff;transform:rotate(-8deg)}
+@keyframes pop{from{transform:scale(.2);opacity:0}to{transform:scale(1);opacity:1}}
+</style>
+</head>
+<body>
+<canvas id="room"></canvas>
+<button id="again" hidden aria-label="again"><i></i></button>
+<script type="module">
+import * as T from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const {sin,cos,abs,sqrt,exp,min,max,hypot,atan,floor,PI}=Math;
+const TAU=PI*2,DEG=PI/180;
+const clamp=(x,a=0,b=1)=>x<a?a:x>b?b:x;
+const mix=(a,b,t)=>a+(b-a)*t;
+const V=(x=0,y=0,z=0)=>new T.Vector3(x,y,z);
+let seed=7927;
+const rnd=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296};
+const range=(a,b)=>a+(b-a)*Math.random();
+
+/* =====================================================================
+   ロジック（純関数）。画面の操作も、末尾の検証関数も、同じ applyStroke を通る。
+   物量：脚4本×72cm（1本だけ+2cm）／1回の削り = 11cm + なぞった長さ×0.2
+         皿3枚／木くず1片 = 4mm分／皿がずれ始める傾き 6.8°、ずり落ちる傾き 13°
+   ===================================================================== */
+const H0=.72,EXCESS=.02;
+const S_MIN=.11,K_TRACE=.20,PIECE=.004;
+const MU=6.8*DEG,TH_ZURI=13*DEG,KC=2.0;
+const LA=.80,LB=.50,HW=.90,HD=.55,TOP=.04,LEGW=.07,PLATE_R=.12;
+const LEGS=[[-LA,-LB],[LA,-LB],[LA,LB],[-LA,LB]];
+const PLATE0=[[-.45,.12],[0,-.14],[.45,.12]];
+const EDGE_X=HW-.03,EDGE_Z=HD-.03;
+const STAGE_H=[.45,.18];
+
+function det3(m){return m[0]*(m[4]*m[8]-m[5]*m[7])-m[1]*(m[3]*m[8]-m[5]*m[6])+m[2]*(m[3]*m[7]-m[4]*m[6])}
+// 脚 k を浮かせ、残り3本の先が床に着く天板の面 y=c+p*x+q*z を解く。gap は脚 k の先の床からの高さ。
+function solvePose(L,k){
+  const M=[],y=[];
+  for(let i=0;i<4;i++){if(i===k)continue;M.push(1,LEGS[i][0],LEGS[i][1]);y.push(L[i])}
+  const D=det3(M),r=[];
+  for(let j=0;j<3;j++){const m=M.slice();for(let row=0;row<3;row++)m[row*3+j]=y[row];r.push(det3(m)/D)}
+  const [c,p,q]=r,gap=c+p*LEGS[k][0]+q*LEGS[k][1]-L[k];
+  return {c,p,q,omit:k,gap,tilt:atan(hypot(p,q))};
+}
+// 床にめり込まない支え方だけを残す。4本の長さが同一平面なら4つ全部、ガタつくなら対角の2つ。
+function posesOf(L){
+  const all=[0,1,2,3].map(k=>solvePose(L,k));
+  const ok=all.filter(s=>s.gap>=-1e-9);
+  return ok.length?ok:[all.reduce((a,b)=>b.gap>a.gap?b:a)];
+}
+function longestLeg(L){let j=0;for(let i=1;i<4;i++)if(L[i]>L[j]+1e-9)j=i;return j}
+function meanLeg(L){return (L[0]+L[1]+L[2]+L[3])/4}
+function stageOf(L){
+  if(L.every(v=>v<=0))return 3;            // 板
+  const H=meanLeg(L);
+  return H>STAGE_H[0]?0:H>STAGE_H[1]?1:2;  // 食卓／ちゃぶ台／おぼん
+}
+function shaveAmount(t,L){return S_MIN+K_TRACE*clamp(t,0,L)}
+function newState(){
+  return {id:'PLAY',L:[H0+EXCESS,H0,H0,H0],plates:PLATE0.map(([x,z])=>({x,z,on:true})),stage:0,strokes:0,restOmit:-1,maxTilt:0};
+}
+function pickRest(ps,j,prev){
+  if(ps.length>=4)return {rest:ps[0],alt:null};
+  const cand=ps.filter(p=>p.omit!==j);           // 削った脚 j の側へ「ガタン」と倒れ込む
+  const rest=cand.find(p=>p.omit===prev)||cand[0]||ps[0];
+  const alt=ps.find(p=>p!==rest)||null;          // 反対側の支え方（揺れの行き先）
+  return {rest,alt};
+}
+/* 1ストロークの状態遷移。入力：j＝なぞった脚、t＝なぞった長さ[m]。
+   連鎖：脚A（L[j]）が短くなる → 支え方B（rest/alt と傾き tilt）を再判定
+        → tilt>TH_ZURI なら皿C全部が「ずり落ち」、tilt>MU なら皿Cが縁へずれ、縁を越えた皿は床へ
+        → 4本とも0なら、板の上に皿が残るかどうかで「板」か「からの板」。 */
+function applyStroke(st,j,t){
+  if(st.id!=='PLAY')return {kind:'blocked',id:st.id,j};
+  if(!(st.L[j]>0))return {kind:'empty',id:st.id,j};
+  const s=shaveAmount(t,st.L[j]),before=st.L[j];
+  st.L[j]=max(0,before-s);if(st.L[j]<1e-6)st.L[j]=0;
+  st.strokes++;
+  const ps=posesOf(st.L);
+  let tilt=0;for(const p of ps)tilt=max(tilt,p.tilt);
+  const {rest,alt}=pickRest(ps,j,st.restOmit);
+  st.restOmit=rest.omit;st.maxTilt=max(st.maxTilt,tilt);
+  let dx=-rest.p,dz=-rest.q;const dl=hypot(dx,dz);
+  if(dl>1e-9){dx/=dl;dz/=dl}else{dx=0;dz=0}
+  const fell=[],moved=[];let id='PLAY';
+  if(tilt>TH_ZURI){
+    id='ZURI';
+    st.plates.forEach((pl,i)=>{if(pl.on){pl.on=false;fell.push({i,dx,dz})}});
+  }else if(tilt>MU){
+    const m=KC*(tilt-MU);
+    st.plates.forEach((pl,i)=>{
+      if(!pl.on)return;
+      const rl=hypot(pl.x,pl.z)||1;
+      let vx=pl.x/rl+.6*dx,vz=pl.z/rl+.6*dz;const vl=hypot(vx,vz)||1;vx/=vl;vz/=vl;
+      pl.x+=m*vx;pl.z+=m*vz;moved.push(i);
+      if(abs(pl.x)>EDGE_X||abs(pl.z)>EDGE_Z){pl.on=false;fell.push({i,dx:vx,dz:vz})}
+    });
+  }
+  const stage=stageOf(st.L),stageUp=stage>st.stage;st.stage=max(st.stage,stage);
+  if(id==='PLAY'&&st.L.every(v=>v<=0))id=st.plates.some(p=>p.on)?'ITA':'KARA';
+  st.id=id;
+  return {kind:'stroke',j,t,s,removed:before-st.L[j],tilt,rest,alt,id,fell,moved,stageUp,stage:st.stage};
+}
+
+/* =====================================================================
+   描画の準備
+   ===================================================================== */
+const canvas=document.getElementById('room'),againBtn=document.getElementById('again');
+const renderer=new T.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
+renderer.outputColorSpace=T.SRGBColorSpace;
+renderer.toneMapping=T.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.0;
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=T.PCFSoftShadowMap;
+const scene=new T.Scene();
+scene.background=new T.Color(0x3b2d23);
+const camera=new T.PerspectiveCamera(42,1,.03,40);
+const maxAniso=min(8,renderer.capabilities.getMaxAnisotropy());
+
+// ---- 手続き生成テクスチャ（画素配列から作る。外部画像なし） ----
+function periodicNoise(n){
+  const g=new Float32Array(n*n);for(let i=0;i<g.length;i++)g[i]=rnd();
+  return (x,y)=>{
+    const xi=floor(x),yi=floor(y),fx=x-xi,fy=y-yi;
+    const X0=((xi%n)+n)%n,Y0=((yi%n)+n)%n,X1=(X0+1)%n,Y1=(Y0+1)%n;
+    const sx=fx*fx*(3-2*fx),sy=fy*fy*(3-2*fy);
+    return mix(mix(g[Y0*n+X0],g[Y0*n+X1],sx),mix(g[Y1*n+X0],g[Y1*n+X1],sx),sy);
+  };
+}
+const N4=periodicNoise(4),N8=periodicNoise(8),N16=periodicNoise(16),N64=periodicNoise(64),N256=periodicNoise(256);
+function makeTex(w,h,fn,srgb=true){
+  const data=new Uint8Array(w*h*4),c=[0,0,0];
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    fn(x/w,y/h,c);const i=(y*w+x)*4;
+    data[i]=clamp(c[0])*255;data[i+1]=clamp(c[1])*255;data[i+2]=clamp(c[2])*255;data[i+3]=255;
+  }
+  const t=new T.DataTexture(data,w,h,T.RGBAFormat);
+  if(srgb)t.colorSpace=T.SRGBColorSpace;
+  t.wrapS=t.wrapT=T.RepeatWrapping;t.magFilter=T.LinearFilter;t.minFilter=T.LinearMipmapLinearFilter;
+  t.generateMipmaps=true;t.anisotropy=maxAniso;t.needsUpdate=true;
+  return t;
+}
+// a：木目に沿う方向、b：木目を横切る方向（0〜1）
+function wood(a,b,c,light,dark,rings=9){
+  const warp=N4(a*4,b*4)*1.1+N8(a*8,b*8)*.35;
+  let ring=.5+.5*sin(TAU*(b*rings+warp));ring=ring*ring*ring;
+  const streak=N256(a*6,b*256)*.55+N64(a*3,b*64)*.45;
+  const f=clamp(.15+ring*.55+(streak-.5)*.5);
+  for(let k=0;k<3;k++)c[k]=mix(light[k],dark[k],f);
+}
+const OAK_L=[.86,.66,.43],OAK_D=[.64,.43,.24];
+const topTex=makeTex(512,256,(u,v,c)=>wood(u,v,c,OAK_L,OAK_D,7));
+const legTex=makeTex(64,256,(u,v,c)=>wood(v,u,c,OAK_L,OAK_D,3));
+const floorTex=makeTex(512,512,(u,v,c)=>{
+  const rows=8,row=floor(v*rows),fv=v*rows-row;
+  const off=((row*.37)%1),seg=(u*2+off)%1,plank=floor(u*2+off)+row*7;
+  const tone=N16(plank*1.7%16,row*2.3%16);
+  const L=[.62+tone*.12,.44+tone*.09,.28+tone*.05],D=[.42,.27,.16];
+  wood(u,fv*.25+row*.13,c,L,D,5);
+  const seam=min(fv,1-fv)*rows*64,end=min(seg,1-seg)*512;
+  const s=clamp(min(seam,end)/2.2);
+  for(let k=0;k<3;k++)c[k]*=.55+.45*s;
+});
+floorTex.repeat.set(2,2);
+const rugTex=makeTex(256,256,(u,v,c)=>{
+  const n=N64(u*64,v*64)*.5+N16(u*16,v*16)*.5,w=.5+.5*sin(TAU*(u*48))*sin(TAU*(v*48));
+  const g=.9+.1*n+.04*w;c[0]=.47*g;c[1]=.58*g;c[2]=.50*g;
+});
+
+// ---- 形の部品 ----
+const mats=new Map();
+function mat(color,rough=.8,extra={}){
+  const key=color+'/'+rough+'/'+JSON.stringify(extra);
+  if(!mats.has(key))mats.set(key,new T.MeshStandardMaterial({color,roughness:rough,...extra}));
+  return mats.get(key);
+}
+function mesh(parent,geo,m,x=0,y=0,z=0,cast=true){
+  const o=new T.Mesh(geo,m);o.position.set(x,y,z);o.castShadow=cast;o.receiveShadow=true;parent.add(o);return o;
+}
+function soften(w,h,d,r,n=3){
+  r=min(w/2,h/2,d/2,r);
+  const g=new T.BoxGeometry(w,h,d,n,n,n),p=g.attributes.position,k=g.attributes.normal;
+  const a=V(),b=V(),hi=V(w/2-r,h/2-r,d/2-r),lo=hi.clone().negate();
+  for(let i=0;i<p.count;i++){
+    a.fromBufferAttribute(p,i);
+    for(const dim of ['x','y','z'])if(abs(a[dim])<(hi[dim]+r)*.99)a[dim]=Math.sign(a[dim])*hi[dim];
+    b.copy(a).clamp(lo,hi);a.sub(b).normalize();
+    k.setXYZ(i,a.x,a.y,a.z);b.addScaledVector(a,r);p.setXYZ(i,b.x,b.y,b.z);
+  }
+  return g;
+}
+const group=(parent=scene)=>{const g=new T.Group();parent.add(g);return g};
+
+/* =====================================================================
+   部屋（食堂）
+   ===================================================================== */
+const floorM=new T.MeshStandardMaterial({map:floorTex,roughness:.62,envMapIntensity:.6});
+const floorMesh=mesh(scene,new T.PlaneGeometry(12,12),floorM,0,-.006,0,false);floorMesh.rotation.x=-PI/2;
+const rugB=mesh(scene,new T.CylinderGeometry(1,1,.004,72),mat(0x4f6b5b,1),0,-.004,0,false);rugB.scale.set(2.04,1,1.43);
+const rugM=new T.MeshStandardMaterial({map:rugTex,roughness:1,envMapIntensity:.4});
+const rug=mesh(scene,new T.CylinderGeometry(1,1,.006,72),rugM,0,-.003,0,false);rug.scale.set(1.95,1,1.35);
+const wallM=mat(0xeadcc6,.95,{envMapIntensity:.5}),trimM=mat(0x6e4b33,.6),whiteM=mat(0xf6f2ea,.5);
+const backWall=mesh(scene,new T.PlaneGeometry(12,3.6),wallM,0,1.8-.006,-2.9,false);
+const leftWall=mesh(scene,new T.PlaneGeometry(12,3.6),wallM,-3.7,1.8-.006,0,false);leftWall.rotation.y=PI/2;
+const rightWall=mesh(scene,new T.PlaneGeometry(12,3.6),wallM,3.7,1.8-.006,0,false);rightWall.rotation.y=-PI/2;
+mesh(scene,new T.BoxGeometry(7.4,.11,.025),trimM,0,.05,-2.888,false);
+mesh(scene,new T.BoxGeometry(.025,.11,12),trimM,-3.688,.05,0,false);
+mesh(scene,new T.BoxGeometry(.025,.11,12),trimM,3.688,.05,0,false);
+// 窓（後ろの壁）
+{
+  const w=group();w.position.set(-1.35,1.62,-2.885);
+  const glass=new T.MeshStandardMaterial({color:0xdcecff,emissive:0xd7ebff,emissiveIntensity:1.25,roughness:.2});
+  mesh(w,new T.PlaneGeometry(1.3,1.25),glass,0,0,.004,false);
+  for(const [x,y,ww,hh] of [[0,.66,1.44,.08],[0,-.66,1.44,.08],[-.68,0,.08,1.4],[.68,0,.08,1.4],[0,0,.04,1.25],[0,.05,1.3,.04]])
+    mesh(w,new T.BoxGeometry(ww,hh,.06),whiteM,x,y,.03,false);
+  mesh(w,new T.BoxGeometry(1.56,.05,.18),whiteM,0,-.72,.08,false);
+}
+// 食器棚
+{
+  const s=group();s.position.set(1.7,0,-2.64);
+  const sideM=mat(0x8b5a3a,.55);
+  mesh(s,soften(1.4,.84,.44,.02),sideM,0,.42,0);
+  for(const x of [-.35,.35]){mesh(s,new T.BoxGeometry(.66,.66,.01),mat(0x7a4d31,.55),x,.42,.222,false);mesh(s,new T.SphereGeometry(.018,12,8),mat(0xd9b779,.3,{metalness:.8}),x+(x<0?.25:-.25),.44,.235)}
+  const vase=new T.LatheGeometry([[0,0],[.05,0],[.07,.05],[.06,.13],[.03,.2],[.035,.24],[0,.24]].map(([x,y])=>new T.Vector2(x,y)),28);
+  mesh(s,vase,new T.MeshPhysicalMaterial({color:0x3f7f9a,roughness:.25,clearcoat:.6}),-.35,.84,0);
+  mesh(s,new T.CylinderGeometry(.004,.004,.26,6),mat(0x4f7a3a,.8),-.35,1.15,0,false);
+  for(let i=0;i<5;i++){const a=i/5*TAU;mesh(s,new T.SphereGeometry(.03,12,8),mat(0xf2c443,.7),-.35+.035*cos(a),1.29+.01*sin(a*2),.035*sin(a))}
+  mesh(s,new T.SphereGeometry(.024,12,8),mat(0xc9762b,.7),-.35,1.3,0);
+  const bowl=new T.LatheGeometry([[0,0],[.06,0],[.12,.05],[.13,.07],[.12,.07],[.06,.02],[0,.02]].map(([x,y])=>new T.Vector2(x,y)),28);
+  mesh(s,bowl,new T.MeshPhysicalMaterial({color:0xf5efe3,roughness:.3,clearcoat:.7}),.3,.84,0);
+  for(const [x,z,c] of [[.27,.0,0xd8452f],[.33,.03,0xe9b23a],[.3,-.04,0x8bb34a]])mesh(s,new T.SphereGeometry(.033,14,10),mat(c,.5),x,.9,z);
+}
+// 鉢植え（左の隅）
+{
+  const p=group();p.position.set(-3.1,0,-2.3);
+  mesh(p,new T.CylinderGeometry(.2,.15,.36,24),mat(0xb8643c,.85),0,.18,0);
+  for(let i=0;i<9;i++){const a=i/9*TAU,l=mesh(p,new T.SphereGeometry(1,12,8),mat(0x4e8a45,.7),.12*cos(a),.62+.12*sin(i*1.7),.12*sin(a));l.scale.set(.06,.28,.11);l.rotation.set(.5*sin(a),a,.5*cos(a))}
+}
+
+// ---- 光 ----
+const hemi=new T.HemisphereLight(0xfff3e2,0x6b4a30,.65);scene.add(hemi);
+const sun=new T.DirectionalLight(0xfff0d8,2.2);
+sun.position.set(-2.6,4.8,-3.4);sun.castShadow=true;
+sun.shadow.mapSize.set(2048,2048);
+Object.assign(sun.shadow.camera,{left:-2.8,right:2.8,top:2.8,bottom:-2.8,near:.5,far:13});
+sun.shadow.bias=-.0004;sun.shadow.normalBias=.02;
+scene.add(sun,sun.target);
+// ペンダントライト（段が下がるたびに一緒に下りてくる）
+const lamp=group();
+const cord=mesh(lamp,new T.CylinderGeometry(.006,.006,1,6).translate(0,.5,0),mat(0x2b2522,.6),0,.02,0,false);
+const shadeGeo=new T.LatheGeometry([[.03,.02],[.05,.02],[.19,-.15],[.215,-.19],[.212,-.195]].map(([x,y])=>new T.Vector2(x,y)),40);
+mesh(lamp,shadeGeo,new T.MeshStandardMaterial({color:0x2f6f6a,roughness:.45,metalness:.2,side:T.DoubleSide}),0,0,0);
+mesh(lamp,new T.SphereGeometry(.045,16,12),new T.MeshStandardMaterial({color:0xfff2d6,emissive:0xffdcaa,emissiveIntensity:3}),0,-.11,0,false);
+const spot=new T.SpotLight(0xffd8a6,16,0,1.0,.7,2);
+spot.position.set(0,-.12,0);spot.castShadow=true;spot.shadow.mapSize.set(1024,1024);spot.shadow.bias=-.0006;spot.shadow.normalBias=.02;
+lamp.add(spot);const spotTarget=new T.Object3D();scene.add(spotTarget);spot.target=spotTarget;
+const LAMP_Y=[1.78,1.36,1.0,.8];
+
+// ---- 環境光（反射用の小さな部屋を PMREM に焼く） ----
+{
+  const pm=new T.PMREMGenerator(renderer),env=new T.Scene();
+  env.add(new T.Mesh(new T.BoxGeometry(12,6,12),new T.MeshBasicMaterial({color:0x8d7764,side:T.BackSide})));
+  const panel=(c,x,y,z,w,h,ry=0,rx=0)=>{const m=new T.Mesh(new T.PlaneGeometry(w,h),new T.MeshBasicMaterial({color:c,side:T.DoubleSide}));m.position.set(x,y,z);m.rotation.set(rx,ry,0);env.add(m)};
+  panel(new T.Color(5,5.3,5.8),-1.3,1.6,-5.8,2.2,2.2);
+  panel(new T.Color(4,3.2,2.2),0,2.9,0,1.2,1.2,0,PI/2);
+  panel(new T.Color(.45,.3,.18),0,-2.9,0,12,12,0,PI/2);
+  scene.environment=pm.fromScene(env,.04).texture;
+}
+
+/* =====================================================================
+   テーブル（天板1枚＋脚4本）。group の原点＝天板の下面の中心。
+   ===================================================================== */
+const table=group();
+const topM=new T.MeshPhysicalMaterial({map:topTex,roughness:.48,clearcoat:.35,clearcoatRoughness:.4,envMapIntensity:.8});
+const board=mesh(table,new T.BoxGeometry(HW*2,TOP,HD*2),topM,0,TOP/2,0);
+const legM=new T.MeshStandardMaterial({map:legTex,roughness:.55,envMapIntensity:.7});
+const cutM=new T.MeshStandardMaterial({color:0xf3d6a6,roughness:.9});
+const legGeo=new T.BoxGeometry(LEGW,1,LEGW).translate(0,-.5,0);
+const cutGeo=new T.BoxGeometry(LEGW*1.01,.003,LEGW*1.01);
+const proxyGeo=new T.CylinderGeometry(.14,.14,1,10).translate(0,-.5,0);
+const legs=[],cuts=[],proxies=[];
+for(let i=0;i<4;i++){
+  const [x,z]=LEGS[i];
+  legs.push(mesh(table,legGeo,legM,x,0,z));
+  const c=mesh(table,cutGeo,cutM,x,0,z,false);c.visible=false;cuts.push(c);
+  const p=new T.Mesh(proxyGeo,new T.MeshBasicMaterial());p.position.set(x,.03,z);p.visible=false;p.userData.leg=i;table.add(p);proxies.push(p);
+}
+
+// ---- 皿3枚（割れない） ----
+const plateGeo=new T.LatheGeometry([[0,0],[.07,0],[.075,.003],[.08,.006],[.112,.016],[.122,.021],[.124,.024],[.12,.025],[.11,.021],[.082,.011],[.075,.009],[0,.009]].map(([x,y])=>new T.Vector2(x,y)),44);
+const plateM=new T.MeshPhysicalMaterial({color:0xfbf8f2,roughness:.28,clearcoat:.8,clearcoatRoughness:.12});
+function makePlate(kind){
+  const g=new T.Group();
+  mesh(g,plateGeo,plateM);
+  const band=mesh(g,new T.TorusGeometry(.111,.0028,6,48),mat([0x3d6fb3,0x4f9a62,0xe0704f][kind],.4),0,.0175,0,false);band.rotation.x=PI/2;band.scale.z=.6;
+  if(kind===0){
+    mesh(g,new T.SphereGeometry(.043,20,14),mat(0xf28a1d,.5),0,.052,0);
+    const leaf=mesh(g,new T.SphereGeometry(1,10,6),mat(0x3f8a3a,.6),.012,.094,0);leaf.scale.set(.018,.006,.009);leaf.rotation.z=.4;
+    mesh(g,new T.SphereGeometry(.03,16,12),mat(0xf6a33a,.5),.06,.038,.035);
+  }else if(kind===1){
+    const b=mesh(g,new T.SphereGeometry(1,20,14),mat(0xcf8c46,.7),-.02,.04,0);b.scale.set(.07,.034,.045);
+    const b2=mesh(g,new T.SphereGeometry(1,20,14),mat(0xd99a55,.7),.045,.034,.03);b2.scale.set(.045,.026,.034);
+  }else{
+    mesh(g,new T.CylinderGeometry(.04,.034,.075,26),new T.MeshPhysicalMaterial({color:0xf3f6f8,roughness:.25,clearcoat:.7}),0,.047,0);
+    mesh(g,new T.CylinderGeometry(.036,.036,.004,26),mat(0x9a5a26,.2),0,.08,0,false);
+    const h=mesh(g,new T.TorusGeometry(.022,.006,8,20,PI*1.3),new T.MeshPhysicalMaterial({color:0xf3f6f8,roughness:.25}),.043,.05,0);h.rotation.z=-PI*.65;
+  }
+  return g;
+}
+const plates=[0,1,2].map(k=>({g:makePlate(k),k,mode:'on',lx:0,lz:0,tx:0,tz:0,delay:0,dx:0,dz:0,speed:0,acc:0,vel:V(),bounce:0,hop:0,wob:0,wobA:0,tumble:0,q0:new T.Quaternion(),qFlat:new T.Quaternion(),axis:V(),st:0}));
+
+// ---- 椅子2脚・座布団2枚（段が下がると入れ替わる） ----
+function makeChair(){
+  const g=new T.Group(),m=mat(0x6b4630,.55);
+  mesh(g,soften(.44,.045,.44,.012),m,0,.45,0);
+  for(const x of [-.18,.18])for(const z of [-.18,.18])mesh(g,new T.BoxGeometry(.04,.45,.04),m,x,.225,z);
+  for(const z of [-.18,.18])mesh(g,new T.BoxGeometry(.04,.5,.04),m,.19,.72,z);
+  mesh(g,soften(.045,.08,.44,.015),m,.19,.95,0);
+  for(const z of [-.09,0,.09])mesh(g,new T.BoxGeometry(.022,.3,.05),m,.19,.74,z);
+  mesh(g,soften(.4,.03,.4,.012),mat(0xc75b3f,.9),0,.485,0);
+  return g;
+}
+function makeCushion(color){
+  const g=new T.Group();
+  mesh(g,soften(.54,.08,.54,.035,4),new T.MeshPhysicalMaterial({color,roughness:.92,sheen:1,sheenColor:new T.Color(0xffffff),sheenRoughness:.6}),0,.04,0);
+  mesh(g,new T.SphereGeometry(.018,10,8),mat(0xe8c15a,.7),0,.082,0);
+  return g;
+}
+const chairs=[0,1].map(i=>{const g=makeChair();scene.add(g);return {g,side:i?-1:1}});
+const cushions=[0x35558f,0x9a3c4a].map((c,i)=>{const g=makeCushion(c);scene.add(g);return {g,side:i?-1:1,vy:0,drop:false,landed:false}});
+const props={chairsAway:false,cushionsIn:false,cushionsAway:false,lampY:LAMP_Y[0],lampGoal:LAMP_Y[0]};
+
+/* =====================================================================
+   木くず（積もって消えない）と、脚ごとの木くずの山
+   ===================================================================== */
+function makeCurlGeo(){
+  const pos=[],nrm=[],idx=[],N=14;
+  for(let k=0;k<=N;k++){
+    const th=k/N*1.75*PI,r=.011*(1-.45*k/N),x=r*cos(th),y=r*sin(th),z=.0016*th;
+    pos.push(x,y,z-.0042,x,y,z+.0042);nrm.push(cos(th),sin(th),0,cos(th),sin(th),0);
+    if(k<N){const a=k*2;idx.push(a,a+1,a+2,a+1,a+3,a+2)}
+  }
+  const g=new T.BufferGeometry();
+  g.setAttribute('position',new T.Float32BufferAttribute(pos,3));
+  g.setAttribute('normal',new T.Float32BufferAttribute(nrm,3));
+  g.setIndex(idx);return g;
+}
+const MAXC=1500;
+const curls=new T.InstancedMesh(makeCurlGeo(),new T.MeshStandardMaterial({color:0xffffff,roughness:.75,side:T.DoubleSide}),MAXC);
+curls.castShadow=true;curls.receiveShadow=true;curls.frustumCulled=false;curls.count=0;
+{const c=new T.Color();for(let i=0;i<MAXC;i++){c.setHSL(.09+.02*Math.random(),.55+.15*Math.random(),.72+.12*Math.random());curls.setColorAt(i,c)}}
+scene.add(curls);
+const flying=[],spawnQueue=[];let nCurl=0;
+const moundM=new T.MeshStandardMaterial({color:0xe9c792,roughness:.95});
+const mounds=LEGS.map(([x,z])=>{
+  const g=new T.SphereGeometry(1,28,9,0,TAU,0,PI/2),p=g.attributes.position;
+  for(let i=0;i<p.count;i++){const y=p.getY(i);if(y>.05){const s=1+(Math.random()-.5)*.22;p.setXYZ(i,p.getX(i)*s,y*(1+(Math.random()-.5)*.3),p.getZ(i)*s)}}
+  g.computeVertexNormals();
+  const m=mesh(scene,g,moundM,0,0,0);
+  const d=hypot(x,z);m.position.set(x+x/d*.36,0,z+z/d*.36);m.visible=false;
+  return {m,n:0,r:.03,h:.003,cx:m.position.x,cz:m.position.z};
+});
+function growMound(M){M.r=min(.2,.04+.0115*sqrt(M.n));M.h=min(.065,.004+.0042*sqrt(M.n));M.m.scale.set(M.r,M.h,M.r);M.m.visible=true}
+function groundAt(x,z){
+  let y=0;
+  for(const M of mounds){if(!M.n)continue;const d=hypot(x-M.cx,z-M.cz)/M.r;if(d<1)y=max(y,M.h*sqrt(1-d*d))}
+  return y;
+}
+const tmpM=new T.Matrix4(),tmpQ=new T.Quaternion(),tmpS=V(),tmpE=new T.Euler();
+function spawnCurl(from,leg){
+  if(nCurl>=MAXC)return;
+  const i=nCurl++;curls.count=nCurl;
+  const M=mounds[leg],a=Math.random()*TAU,r=(M.r+.035)*sqrt(Math.random())*.95;
+  flying.push({i,leg,a:from.clone(),b:V(M.cx+r*cos(a),0,M.cz+r*sin(a)),t:0,dur:.32+.28*sqrt(max(0,from.y)),arc:range(.04,.12),
+    e:new T.Euler(Math.random()*TAU,Math.random()*TAU,Math.random()*TAU),w:V(range(-14,14),range(-14,14),range(-14,14)),s:range(.75,1.3)});
+}
+function updateCurls(dt){
+  let n=0;while(spawnQueue.length&&n<4){const q=spawnQueue.shift();spawnCurl(q.p,q.leg);n++}
+  if(!flying.length)return;
+  for(let k=flying.length-1;k>=0;k--){
+    const f=flying[k];f.t+=dt;const u=min(1,f.t/f.dur);
+    const p=V().lerpVectors(f.a,f.b,u);p.y+=f.arc*4*u*(1-u);
+    f.e.x+=f.w.x*dt;f.e.y+=f.w.y*dt;f.e.z+=f.w.z*dt;
+    if(u>=1){
+      const M=mounds[f.leg];M.n++;growMound(M);
+      p.y=groundAt(p.x,p.z)+.003;
+      tmpE.set(PI/2+range(-.5,.5),Math.random()*TAU,range(-.4,.4));
+      flying.splice(k,1);
+    }else tmpE.copy(f.e);
+    tmpQ.setFromEuler(tmpE);tmpS.setScalar(f.s);tmpM.compose(p,tmpQ,tmpS);curls.setMatrixAt(f.i,tmpM);
+  }
+  curls.instanceMatrix.needsUpdate=true;
+}
+
+// ---- 目印：いちばん長い脚の足元の輪と、最初だけ脚をなぞってみせる光の粒 ----
+const ring=mesh(scene,new T.RingGeometry(.085,.112,48).rotateX(-PI/2),new T.MeshBasicMaterial({color:0xfff0b8,transparent:true,opacity:.6,depthWrite:false}),0,.004,0,false);
+const ghost=mesh(scene,new T.SphereGeometry(.03,16,12),new T.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:.8,depthTest:false}),0,0,0,false);
+ghost.renderOrder=10;
+const puffs=[];
+for(let i=0;i<16;i++){const m=mesh(scene,new T.SphereGeometry(.05,10,8),new T.MeshStandardMaterial({color:0xfff8ee,roughness:1,transparent:true,opacity:0}),0,-1,0,false);puffs.push({m,t:9,v:V()})}
+function puff(x,z){for(let i=0;i<8;i++){const p=puffs.find(q=>q.t>=1)||puffs[i];const a=i/8*TAU;p.t=0;p.m.position.set(x+.2*cos(a),.04,z+.2*sin(a));p.v.set(.6*cos(a),.25,.6*sin(a))}}
+
+/* =====================================================================
+   音（WebAudio で合成。外部ファイルなし）
+   ===================================================================== */
+let ac=null,out=null,nbuf=null;
+function ensureAudio(){
+  if(!ac){
+    try{ac=new (window.AudioContext||window.webkitAudioContext)()}catch(e){return}
+    out=ac.createGain();out.gain.value=.9;
+    const comp=ac.createDynamicsCompressor();out.connect(comp);comp.connect(ac.destination);
+    nbuf=ac.createBuffer(1,ac.sampleRate,ac.sampleRate);const d=nbuf.getChannelData(0);
+    for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  }
+  if(ac.state==='suspended')ac.resume();
+}
+function nz({f=2000,f2=0,q=1,dur=.08,gain=.3,type='bandpass',at=0}){
+  if(!ac)return;const t=ac.currentTime+at;
+  const s=ac.createBufferSource();s.buffer=nbuf;
+  const fl=ac.createBiquadFilter();fl.type=type;fl.frequency.setValueAtTime(f,t);if(f2)fl.frequency.exponentialRampToValueAtTime(f2,t+dur);fl.Q.value=q;
+  const g=ac.createGain();g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(max(.0002,gain),t+.006);g.gain.exponentialRampToValueAtTime(.0001,t+dur);
+  s.connect(fl);fl.connect(g);g.connect(out);s.start(t,Math.random()*.5);s.stop(t+dur+.05);
+}
+function tn({f=440,f2=0,dur=.2,gain=.2,type='sine',at=0}){
+  if(!ac)return;const t=ac.currentTime+at;
+  const o=ac.createOscillator();o.type=type;o.frequency.setValueAtTime(f,t);if(f2)o.frequency.exponentialRampToValueAtTime(f2,t+dur);
+  const g=ac.createGain();g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(max(.0002,gain),t+.008);g.gain.exponentialRampToValueAtTime(.0001,t+dur);
+  o.connect(g);g.connect(out);o.start(t);o.stop(t+dur+.05);
+}
+const sfx={
+  shave:v=>nz({f:range(2600,4800),q:1.3,dur:.06,gain:.04+.13*v}),
+  bite:()=>{nz({f:2200,f2:5200,q:1,dur:.12,gain:.16});tn({f:300,f2:200,dur:.05,gain:.05,type:'triangle'})},
+  clunk:v=>{tn({f:96,f2:52,dur:.24,gain:.4*v});nz({f:700,q:.8,dur:.09,gain:.28*v,type:'lowpass'});nz({f:1800,q:4,dur:.03,gain:.12*v})},
+  tick:v=>{nz({f:1500,q:3,dur:.04,gain:.17*v});tn({f:170,dur:.06,gain:.09*v})},
+  clink:(v=1,at=0)=>{tn({f:2093,dur:.4,gain:.07*v,at});tn({f:3160,dur:.28,gain:.04*v,at});tn({f:5230,dur:.12,gain:.015*v,at})},
+  plate:v=>{tn({f:540,f2:380,dur:.16,gain:.14*v});tn({f:1720,dur:.24,gain:.05*v})},
+  peta:()=>{tn({f:72,f2:44,dur:.38,gain:.5});nz({f:420,q:.7,dur:.2,gain:.32,type:'lowpass'})},
+  slide:()=>nz({f:700,f2:2400,q:.9,dur:.95,gain:.12}),
+  poof:()=>nz({f:280,f2:1300,q:.6,dur:.4,gain:.15,type:'lowpass'}),
+  nope:()=>{tn({f:150,f2:118,dur:.13,gain:.13});nz({f:800,q:2,dur:.05,gain:.06})},
+  tok:()=>{tn({f:220,f2:180,dur:.09,gain:.12});nz({f:1200,q:3,dur:.03,gain:.05})}
+};
+
+/* =====================================================================
+   表示状態
+   ===================================================================== */
+let game=newState();
+const view={Ld:game.L.slice(),Lt:game.L.slice(),cut:[0,0,0,0],pose:{c:H0,p:0,q:0},rest:null,alt:null};
+let anim=null,ptr=null,camOverride=null,ending=null,time=0,lastInput=0,firstRock=true;
+const events=[];
+const later=(dt,fn)=>events.push({at:time+dt,fn});
+const lerpPose=(a,b,u)=>({c:mix(a.c,b.c,u),p:mix(a.p,b.p,u),q:mix(a.q,b.q,u)});
+const UP=V(0,1,0),tN=V(),tP=V();
+
+function placeTable(P){
+  tN.set(-P.p,1,-P.q).normalize();
+  table.quaternion.setFromUnitVectors(UP,tN);
+  table.position.set(0,P.c,0);table.updateMatrixWorld(true);
+  let lo=Infinity;
+  for(let i=0;i<4;i++){tP.set(LEGS[i][0],-view.Ld[i],LEGS[i][1]).applyMatrix4(table.matrixWorld);lo=min(lo,tP.y)}
+  for(const sx of [-1,1])for(const sz of [-1,1]){tP.set(sx*HW,0,sz*HD).applyMatrix4(table.matrixWorld);lo=min(lo,tP.y)}
+  table.position.y-=lo;table.updateMatrixWorld(true);
+}
+function updateLegs(dt){
+  for(let i=0;i<4;i++){
+    view.Ld[i]+=(view.Lt[i]-view.Ld[i])*min(1,dt*16);
+    if(abs(view.Ld[i]-view.Lt[i])<1e-4)view.Ld[i]=view.Lt[i];
+    const L=view.Ld[i],on=L>.0008;
+    legs[i].visible=on;legs[i].scale.y=max(L,.0008);
+    cuts[i].visible=on&&!!view.cut[i];cuts[i].position.y=-L+.0016;
+    proxies[i].scale.y=max(L,.15)+.06;
+  }
+}
+function updatePose(dt){
+  if(anim){
+    anim.t+=dt;let P;
+    if(anim.t<anim.drop){const u=anim.t/anim.drop;P=lerpPose(anim.from,anim.rest,u*u)}
+    else{
+      if(!anim.landed){anim.landed=true;anim.onLand&&anim.onLand()}
+      const tau=anim.t-anim.drop;
+      if(anim.alt&&anim.amp>0){
+        const env=anim.amp*exp(-tau*anim.decay),ph=tau*anim.omega;
+        const w=min(1,env*abs(sin(ph)));P=lerpPose(anim.rest,anim.alt,w);
+        const half=floor(ph/PI);
+        if(half>anim.half){anim.half=half;if(env>.05)sfx.tick(min(1,env*1.4))}
+        if(env<.01){anim=null;P=view.rest}
+      }else{P=anim.rest;anim=null}
+    }
+    view.pose=P;
+  }
+  placeTable(view.pose);
+}
+function rock(amp){
+  if(game.id!=='PLAY'||!view.alt||(anim&&!anim.landed))return false;
+  anim={from:view.rest,rest:view.rest,alt:view.alt,t:0,drop:0,amp,decay:2.1,omega:12,half:0,landed:true};
+  return true;
+}
+
+// ---- 皿の表示 ----
+function seatPlates(){
+  plates.forEach((o,i)=>{
+    table.add(o.g);o.mode='on';o.lx=o.tx=PLATE0[i][0];o.lz=o.tz=PLATE0[i][1];
+    o.g.position.set(o.lx,TOP,o.lz);o.g.quaternion.identity();o.g.rotation.y=i*1.3;o.delay=0;o.hop=0;o.wob=0;
+  });
+}
+const qa=new T.Quaternion(),qb=new T.Quaternion();
+function updatePlates(dt){
+  for(const o of plates){
+    if(o.delay>0){o.delay-=dt;o.g.position.set(o.lx,TOP,o.lz);continue}
+    if(o.mode==='on'){
+      const k=min(1,dt*5);o.lx+=(o.tx-o.lx)*k;o.lz+=(o.tz-o.lz)*k;
+      let y=TOP;if(o.hop>0){o.hop=max(0,o.hop-dt*2.4);y+=.014*sin(o.hop*PI)}
+      o.g.position.set(o.lx,y,o.lz);
+    }else if(o.mode==='slide'){
+      o.speed+=o.acc*dt;o.lx+=o.dx*o.speed*dt;o.lz+=o.dz*o.speed*dt;o.g.position.set(o.lx,TOP,o.lz);
+      if(abs(o.lx)>HW+PLATE_R*.85||abs(o.lz)>HD+PLATE_R*.85){
+        o.vel.set(o.dx*o.speed*.55,0,o.dz*o.speed*.55).applyQuaternion(table.quaternion);
+        scene.attach(o.g);o.q0.copy(o.g.quaternion);
+        tmpE.setFromQuaternion(o.q0,'YXZ');o.qFlat.setFromAxisAngle(UP,tmpE.y);
+        o.axis.set(o.vel.z,0,-o.vel.x).normalize();o.tumble=0;o.mode='fall';o.bounce=0;
+      }
+    }else if(o.mode==='fall'){
+      o.vel.y-=9.8*dt;o.g.position.addScaledVector(o.vel,dt);
+      o.tumble=min(.75,o.tumble+dt*2.6);qa.setFromAxisAngle(o.axis,o.tumble);o.g.quaternion.copy(qa).multiply(o.q0);
+      const gy=groundAt(o.g.position.x,o.g.position.z);
+      if(o.g.position.y<=gy&&o.vel.y<0){
+        o.g.position.y=gy;
+        if(!o.bounce){o.bounce=1;o.vel.y*=-.28;o.vel.x*=.35;o.vel.z*=.35;sfx.plate(1)}
+        else{o.mode='settle';o.st=0;o.q0.copy(o.g.quaternion);sfx.plate(.35)}
+      }
+    }else if(o.mode==='settle'){
+      o.st=min(1,o.st+dt*4);o.g.quaternion.slerpQuaternions(o.q0,o.qFlat,o.st*o.st*(3-2*o.st));
+      o.g.position.y=groundAt(o.g.position.x,o.g.position.z);
+      if(o.st>=1)o.mode='floor';
+    }else if(o.mode==='floor'){
+      if(o.wob>0){
+        o.wob=max(0,o.wob-dt*.55);o.wobA+=dt*(10+18*(1-o.wob));
+        o.axis.set(cos(o.wobA),0,sin(o.wobA));qa.setFromAxisAngle(o.axis,.16*o.wob*o.wob);o.g.quaternion.copy(qa).multiply(o.qFlat);
+      }
+    }
+  }
+}
+
+// ---- 段（食卓 → ちゃぶ台 → おぼん → 板） ----
+function stageChange(s){
+  if(s>=1&&!props.chairsAway){
+    props.chairsAway=true;sfx.poof();
+    later(.45,()=>{props.cushionsIn=true;cushions.forEach(c=>{c.g.visible=true;c.g.position.set(c.side*.45,.9,-.98);c.vy=0;c.drop=true;c.landed=false})});
+  }
+  if(s>=2&&!props.cushionsAway){props.cushionsAway=true;later(props.cushionsIn?.2:.9,()=>sfx.poof())}
+  props.lampGoal=LAMP_Y[s];
+}
+function resetProps(){
+  chairs.forEach(c=>{c.g.position.set(c.side*.45,0,-.98);c.g.rotation.y=PI/2});
+  cushions.forEach(c=>{c.g.visible=false;c.g.position.set(c.side*.45,.9,-.98);c.g.rotation.y=0;c.drop=false;c.landed=false});
+  Object.assign(props,{chairsAway:false,cushionsIn:false,cushionsAway:false,lampY:LAMP_Y[0],lampGoal:LAMP_Y[0]});
+}
+function updateProps(dt){
+  const k=min(1,dt*2.6);
+  chairs.forEach(c=>{
+    const gx=props.chairsAway?c.side*2.05:c.side*.45,gz=props.chairsAway?-2.05:-.98;
+    c.g.position.x+=(gx-c.g.position.x)*k;c.g.position.z+=(gz-c.g.position.z)*k;
+    const gr=PI/2+(props.chairsAway?-.45*c.side:0);c.g.rotation.y+=(gr-c.g.rotation.y)*k;
+  });
+  cushions.forEach(c=>{
+    if(!c.g.visible)return;
+    if(c.drop&&!c.landed){c.vy-=9.8*dt;c.g.position.y+=c.vy*dt;if(c.g.position.y<=0){c.g.position.y=0;c.landed=true;puff(c.g.position.x,c.g.position.z);if(c.side>0)sfx.poof()}}
+    if(props.cushionsAway&&c.landed){const gx=c.side*1.75,gz=-1.95;c.g.position.x+=(gx-c.g.position.x)*k;c.g.position.z+=(gz-c.g.position.z)*k;c.g.rotation.y+=(.6*c.side-c.g.rotation.y)*k}
+  });
+  props.lampY+=(props.lampGoal-props.lampY)*min(1,dt*1.4);
+  lamp.position.set(0,props.lampY,0);cord.scale.y=max(.1,3.7-props.lampY);
+  for(const p of puffs){if(p.t>=1)continue;p.t+=dt*1.6;p.m.position.addScaledVector(p.v,dt);p.v.multiplyScalar(1-dt*3);p.m.scale.setScalar(.6+p.t*1.6);p.m.material.opacity=.55*(1-p.t)}
+}
+
+// ---- 目印 ----
+function legFoot(i,out){return out.set(LEGS[i][0],-view.Ld[i],LEGS[i][1]).applyMatrix4(table.matrixWorld)}
+function updateHints(){
+  const play=game.id==='PLAY',busy=ptr&&ptr.mode==='leg';
+  const j=longestLeg(game.L);
+  ring.visible=play&&!busy&&game.L[j]>0;
+  if(ring.visible){legFoot(j,tP);ring.position.set(tP.x,.004,tP.z);const s=1+.12*sin(time*4);ring.scale.set(s,1,s);ring.material.opacity=.38+.25*sin(time*4)}
+  ghost.visible=false;
+  if(play&&!busy&&game.strokes===0){
+    const ph=(time*.75)%1;
+    if(ph<.72){
+      const u=mix(.06,.5,ph/.72)*view.Ld[j];
+      tP.set(LEGS[j][0],-u,LEGS[j][1]).applyMatrix4(table.matrixWorld);
+      ghost.position.copy(tP).addScaledVector(V().subVectors(camera.position,tP).normalize(),.05);
+      ghost.visible=true;ghost.material.opacity=.85*sin(PI*ph/.72);
+    }
+  }
+}
+
+// ---- カメラ（ドラッグで回る・脚が縮むほど寄る・結末で床まで降りる） ----
+const cam={yaw:-.75,pitch:.34,dist:3.4,ty:.42,aspectFix:1,yawGoal:null};
+// いちばん長い脚が奥の脚なら、天板に隠れないようにその脚の側へカメラが回り込む
+function aimAtLongest(){const j=longestLeg(game.L);cam.yawGoal=LEGS[j][1]<0&&game.L[j]>0?Math.sign(LEGS[j][0])*.92:null}
+function placeCamera(){
+  const arm=cam.dist*cos(cam.pitch);
+  camera.position.set(arm*sin(cam.yaw),cam.ty+cam.dist*sin(cam.pitch),arm*cos(cam.yaw));
+  camera.lookAt(0,cam.ty,0);
+}
+function updateCamera(dt){
+  const f=clamp(meanLeg(view.Ld)/H0,0,1.1);
+  let dGoal=(2.0+1.4*f),tyGoal=.07+.35*f;
+  if(cam.yawGoal!==null){cam.yaw+=(cam.yawGoal-cam.yaw)*min(1,dt*2.2);if(abs(cam.yawGoal-cam.yaw)<.01)cam.yawGoal=null}
+  if(!camOverride){const cap=.16+.6*f;if(cam.pitch>cap)cam.pitch+=(cap-cam.pitch)*min(1,dt*1.5)}
+  if(camOverride){
+    dGoal=camOverride.dist;tyGoal=camOverride.ty;
+    if(!camOverride.free)cam.pitch+=(camOverride.pitch-cam.pitch)*min(1,dt*camOverride.rate);
+    const k=min(1,dt*camOverride.rate);cam.dist+=(dGoal*cam.aspectFix-cam.dist)*k;cam.ty+=(tyGoal-cam.ty)*k;
+  }else{
+    const k=min(1,dt*1.5);cam.dist+=(dGoal*cam.aspectFix-cam.dist)*k;cam.ty+=(tyGoal-cam.ty)*k;
+  }
+  placeCamera();
+  spotTarget.position.set(0,table.position.y,0);
+}
+function resize(){
+  const w=canvas.clientWidth||innerWidth,h=canvas.clientHeight||innerHeight;
+  renderer.setPixelRatio(min(devicePixelRatio||1,1.6));renderer.setSize(w,h,false);
+  camera.aspect=w/h;cam.aspectFix=max(1,1.38/camera.aspect);camera.updateProjectionMatrix();
+}
+addEventListener('resize',resize);
+if(window.visualViewport)visualViewport.addEventListener('resize',resize);
+
+/* =====================================================================
+   1ストロークの結果を画面に流す（連鎖の可視化）
+   ===================================================================== */
+function onStroke(res){
+  if(res.kind!=='stroke')return;
+  view.Lt=game.L.slice();lastInput=time;
+  const from={...view.pose},end=res.id==='ITA'||res.id==='KARA';
+  const dist=abs(res.rest.c-from.c)+abs(hypot(res.rest.p,res.rest.q)-hypot(from.p,from.q));
+  const drop=end?.26:clamp(.07+sqrt(dist)*.45,.08,.2);
+  view.rest=res.rest;view.alt=res.alt;
+  anim={from,rest:res.rest,alt:res.id==='PLAY'?res.alt:null,t:0,drop,amp:res.id==='PLAY'?.62:0,decay:2.6,omega:11,half:0,landed:false,onLand:()=>landed(res)};
+  game.plates.forEach((p,i)=>{if(p.on){plates[i].tx=p.x;plates[i].tz=p.z;plates[i].delay=drop}});
+  for(const f of res.fell){
+    const o=plates[f.i];o.mode='slide';o.dx=f.dx;o.dz=f.dz;
+    o.speed=res.id==='ZURI'?.12:.3;o.acc=res.id==='ZURI'?3.2:1.6;o.delay=drop+(res.id==='ZURI'?f.i*.07:.05);
+  }
+  if(res.stageUp)stageChange(res.stage);
+  if(res.id==='PLAY')aimAtLongest();
+  if(res.id==='ZURI'){
+    ending={id:'ZURI',t0:time};
+    later(.7,()=>{camOverride={dist:2.9,ty:.3,pitch:.42,rate:.9,free:false}});
+    later(2.4,showAgain);
+  }
+}
+function landed(res){
+  if(res.id==='ITA'||res.id==='KARA'){
+    // 核の瞬間：ぺたっ → （板なら）カタンを一度だけ → 1.5秒の静止 → 床の高さへ
+    sfx.peta();puff(0,HD+.15);puff(0,-HD-.15);
+    if(res.id==='ITA')later(.11,()=>{sfx.clink(1.1);plates.forEach(o=>{if(o.mode==='on')o.hop=1})});
+    ending={id:res.id,t0:time};
+    later(1.5,()=>{camOverride={dist:2.05,ty:.035,pitch:.15,rate:.75,free:false}});
+    later(3.0,showAgain);
+  }else{
+    sfx.clunk(clamp(.45+res.tilt*3.5,.45,1));
+    if(res.id==='ZURI')later(.08,()=>sfx.slide());
+    else if(res.moved.length)later(.05,()=>sfx.clink(.45));
+  }
+}
+function showAgain(){againBtn.hidden=false}
+
+/* =====================================================================
+   入力（タップとドラッグのみ）
+   ===================================================================== */
+const ray=new T.Raycaster(),ndc=new T.Vector2();
+function setRay(x,y){const r=canvas.getBoundingClientRect();ndc.set((x-r.left)/r.width*2-1,-(y-r.top)/r.height*2+1);ray.setFromCamera(ndc,camera)}
+function pickLeg(){
+  const act=proxies.filter((p,i)=>game.L[i]>0);
+  const hits=ray.intersectObjects(act,false);if(!hits.length)return -1;
+  const b=ray.intersectObject(board,false),j=hits[0].object.userData.leg;
+  // 短くなった脚（15cm未満）は天板の陰に入るので、その角を触れば「その脚」とみなす
+  if(b.length&&b[0].distance<hits[0].distance-.06&&game.L[j]>=.15)return -1;
+  return j;
+}
+function legParam(i){
+  const P=V(LEGS[i][0],0,LEGS[i][1]).applyMatrix4(table.matrixWorld);
+  const w=V(0,-1,0).applyQuaternion(table.quaternion);
+  const o=ray.ray.origin,d=ray.ray.direction,r=V().subVectors(o,P);
+  const a=d.dot(d),b=d.dot(w),c=w.dot(w),e=d.dot(r),f=w.dot(r),den=b*b-a*c;
+  if(abs(den)<1e-9)return null;
+  return {u:(b*e-a*f)/den,P,w};
+}
+function fingerPoint(i,u){
+  const lp=legParam(i);const P=lp?lp.P:V(),w=lp?lp.w:V(0,-1,0);
+  const p=P.clone().addScaledVector(w,u);
+  return p.addScaledVector(V().subVectors(camera.position,p).setY(0).normalize(),LEGW*.55);
+}
+function queueShavings(){
+  const want=floor(min(shaveAmount(ptr.t,ptr.L0),ptr.L0)/PIECE+.5);
+  const u=clamp(ptr.u,0,view.Lt[ptr.leg]);
+  while(ptr.spawned<want){spawnQueue.push({p:fingerPoint(ptr.leg,u),leg:ptr.leg});ptr.spawned++}
+}
+canvas.addEventListener('pointerdown',e=>{
+  if(ptr)return;
+  ensureAudio();lastInput=time;
+  canvas.setPointerCapture(e.pointerId);
+  ptr={id:e.pointerId,x0:e.clientX,y0:e.clientY,x:e.clientX,y:e.clientY,t0:time,mode:'pending'};
+  setRay(e.clientX,e.clientY);
+  const j=pickLeg();
+  if(j>=0&&game.id==='PLAY'){
+    // 脚をなぞり始める：触れた瞬間に最低量（11cm）は必ず削れる
+    const lp=legParam(j);
+    Object.assign(ptr,{mode:'leg',leg:j,L0:game.L[j],t:0,u:lp?clamp(lp.u,0,game.L[j]):0,spawned:0,lastSfx:0});
+    view.cut[j]=1;view.Lt[j]=ptr.L0-min(shaveAmount(0,ptr.L0),ptr.L0);
+    sfx.bite();queueShavings();
+  }else if(j>=0&&game.id==='ZURI'){
+    sfx.nope();ptr.mode='orbit-wait';
+  }
+});
+canvas.addEventListener('pointermove',e=>{
+  if(!ptr||e.pointerId!==ptr.id)return;
+  const dx=e.clientX-ptr.x,dy=e.clientY-ptr.y;ptr.x=e.clientX;ptr.y=e.clientY;
+  if(ptr.mode==='leg'){
+    setRay(e.clientX,e.clientY);const lp=legParam(ptr.leg);
+    if(lp){
+      const u=clamp(lp.u,0,ptr.L0),du=abs(u-ptr.u);
+      ptr.t+=du;ptr.u=u;  // 入力変数 t：脚に沿って指が動いた道のり[m]
+      view.Lt[ptr.leg]=ptr.L0-min(shaveAmount(ptr.t,ptr.L0),ptr.L0);
+      queueShavings();
+      if(du>.002&&time-ptr.lastSfx>.045){ptr.lastSfx=time;sfx.shave(clamp(du*40))}
+    }
+    return;
+  }
+  if(ptr.mode==='pending'||ptr.mode==='orbit-wait'){
+    if(hypot(e.clientX-ptr.x0,e.clientY-ptr.y0)>8)ptr.mode='orbit';else return;
+  }
+  if(ptr.mode==='orbit'){
+    cam.yaw=clamp(cam.yaw-dx*.006,-1.15,1.15);
+    cam.pitch=clamp(cam.pitch+dy*.004,.1,1.0);
+    if(camOverride)camOverride.free=true;
+    cam.yawGoal=null;
+  }
+});
+function endPointer(e){
+  if(!ptr||e.pointerId!==ptr.id)return;
+  const p=ptr;ptr=null;lastInput=time;
+  if(p.mode==='leg'){
+    // ★入力値（どの脚 j・なぞった長さ t）をそのまま状態遷移の条件式へ
+    const res=applyStroke(game,p.leg,p.t);
+    onStroke(res);
+  }else if(p.mode==='pending'){
+    setRay(p.x,p.y);tap();
+  }
+}
+canvas.addEventListener('pointerup',endPointer);
+canvas.addEventListener('pointercancel',endPointer);
+function tap(){
+  const ph=ray.intersectObjects(plates.map(o=>o.g),true);
+  const hitPlate=ph.length?plates.find(o=>{let n=ph[0].object;while(n){if(n===o.g)return true;n=n.parent}return false}):null;
+  const bh=ray.intersectObject(board,false);
+  if(game.id==='PLAY'){
+    if(hitPlate||bh.length){if(rock(1.15))sfx.tick(.8);else sfx.tok()}
+  }else if(game.id==='ITA'){
+    // 板：もう揺れない。皿だけが小さく跳ねて鳴る
+    if(hitPlate&&hitPlate.mode==='on'){hitPlate.hop=1;sfx.clink(1)}else if(bh.length)sfx.tok();
+  }else if(game.id==='KARA'){
+    // からの板：皿は床の上。触るとその場でくるくる揺れるだけ
+    if(hitPlate&&hitPlate.mode==='floor'){hitPlate.wob=1;hitPlate.wobA=0;sfx.clink(.8)}else if(bh.length)sfx.tok();
+  }else if(game.id==='ZURI'){
+    if(hitPlate&&hitPlate.mode==='floor'){hitPlate.wob=.6;hitPlate.wobA=0;sfx.plate(.4)}
+  }
+}
+againBtn.addEventListener('pointerdown',e=>e.stopPropagation());
+againBtn.addEventListener('click',()=>{ensureAudio();sfx.poof();reset()});
+
+/* =====================================================================
+   やり直し・ループ
+   ===================================================================== */
+function reset(){
+  game=newState();
+  view.Lt=game.L.slice();view.Ld=game.L.slice();view.cut=[0,0,0,0];
+  const ps=posesOf(game.L),pr=pickRest(ps,-1,-1);
+  view.rest=pr.rest;view.alt=pr.alt;view.pose={...pr.rest};game.restOmit=pr.rest.omit;
+  anim=null;ptr=null;camOverride=null;ending=null;events.length=0;
+  seatPlates();
+  nCurl=0;curls.count=0;flying.length=0;spawnQueue.length=0;
+  for(const M of mounds){M.n=0;M.m.visible=false}
+  resetProps();
+  againBtn.hidden=true;
+  cam.dist=3.4*cam.aspectFix;cam.ty=.42;cam.pitch=.34;cam.yaw=-.75;cam.yawGoal=null;
+  firstRock=true;lastInput=time;
+}
+let lastMs=performance.now();
+function frame(ms){
+  const dt=min(.05,(ms-lastMs)/1000);lastMs=ms;time+=dt;
+  for(let i=events.length-1;i>=0;i--)if(events[i].at<=time){const ev=events.splice(i,1)[0];ev.fn()}
+  if(game.id==='PLAY'&&!ptr){
+    if(firstRock&&time-lastInput>.9){firstRock=false;if(rock(1.1))lastInput=time}
+    else if(time-lastInput>5){if(rock(.55))lastInput=time;else lastInput=time-4}
+  }
+  updateLegs(dt);updatePose(dt);updatePlates(dt);updateCurls(dt);updateProps(dt);updateHints();updateCamera(dt);
+  renderer.render(scene,camera);
+  requestAnimationFrame(frame);
+}
+resize();reset();placeTable(view.pose);placeCamera();
+requestAnimationFrame(frame);
+
+/* =====================================================================
+   検証（完了条件4）：有効入力範囲内の3つの具体的入力値を、画面と同じ applyStroke に代入する。
+   手順：初期状態から、毎回「いちばん長い脚」を同じ長さ t だけなぞり、終了状態まで進める。
+   ┌────────────┬────────────────────────────────────┬───────┬──────────────────────────────┐
+   │具体的入力値│発火条件式                          │到達状態ID│発生する構造変化                    │
+   ├────────────┼────────────────────────────────────┼───────┼──────────────────────────────┤
+   │t = 0.05 m  │s=0.11+0.2*min(t,L)=0.12m。傾き最大≒6.9°│ITA    │脚4本が非表示・天板が床に水平、皿は  │
+   │（ほぼタップ）│→ tilt>TH_ZURI(13°) は一度も成立せず、 │（板）  │天板の子のまま板の上に残る。脚の当たり│
+   │            │L.every(v=>v<=0) && plates.some(on)   │       │判定は消え、次の操作は「皿を触ると跳ね│
+   │            │                                      │       │る」と「↻」だけ。                    │
+   ├────────────┼────────────────────────────────────┼───────┼──────────────────────────────┤
+   │t = 0.30 m  │s=0.17m。傾き最大≒10°。毎回             │KARA   │脚4本が非表示・天板が床に水平。皿3枚は│
+   │            │tilt>MU(6.8°) で皿が縁へずれ、          │（からの│天板から外れ、部屋（scene）の子として │
+   │            │|x|>EDGE_X||| z|>EDGE_Z で on=false。   │ 板）   │床に置かれる。次の操作は「床の皿を触る│
+   │            │最後に L.every(v=>v<=0) && !plates.some(on)│    │と揺れる」と「↻」だけ。              │
+   ├────────────┼────────────────────────────────────┼───────┼──────────────────────────────┤
+   │t = 0.65 m  │s=0.24m。1回目で傾き≒14.5° →           │ZURI   │脚は残ったまま（L>0）天板が13°超で   │
+   │（脚まるごと）│tilt>TH_ZURI が成立し、皿全部 on=false │（ずり  │傾いて止まる。皿3枚はすべり落ちて床へ│
+   │            │                                      │ 落ち） │。脚をなぞっても削れない（blocked）。│
+   │            │                                      │       │自動で直さない。次の操作は「↻」のみ。│
+   └────────────┴────────────────────────────────────┴───────┴──────────────────────────────┘ */
+function simulateConstant(t){
+  const st=newState();
+  for(let n=0;n<400&&st.id==='PLAY';n++)applyStroke(st,longestLeg(st.L),t);
+  return {t,id:st.id,strokes:st.strokes,platesOnBoard:st.plates.filter(p=>p.on).length,legsLeft:st.L.filter(v=>v>0).length,maxTiltDeg:+(st.maxTilt/DEG).toFixed(2)};
+}
+function verifyBranches(){
+  const cases=[[0.05,'ITA'],[0.30,'KARA'],[0.65,'ZURI']];
+  const rows=cases.map(([t,want])=>{const r=simulateConstant(t);r.expected=want;r.ok=r.id===want;console.assert(r.ok,'c79 branch check failed',r);return r});
+  const distinct=new Set(rows.map(r=>r.id)).size===3;
+  console.assert(distinct,'c79: three inputs must reach three distinct states');
+  const blocked=(()=>{const st=newState();applyStroke(st,0,0.65);const r=applyStroke(st,1,0);return st.id==='ZURI'&&r.kind==='blocked'})();
+  console.assert(blocked,'c79: ZURI must not accept further shaving');
+  return {rows,distinct,zuriBlocksInput:blocked,pass:rows.every(r=>r.ok)&&distinct&&blocked};
+}
+window.c79={verify:verifyBranches(),get state(){return game},get camBusy(){return cam.yawGoal!==null||!!anim},applyStroke,simulateConstant,
+  legScreen(i){const a=V(LEGS[i][0],-view.Ld[i]*.15,LEGS[i][1]).applyMatrix4(table.matrixWorld).project(camera),b=V(LEGS[i][0],-view.Ld[i]*.85,LEGS[i][1]).applyMatrix4(table.matrixWorld).project(camera);
+    const r=canvas.getBoundingClientRect(),s=p=>({x:r.left+(p.x+1)/2*r.width,y:r.top+(1-p.y)/2*r.height});return {top:s(a),bottom:s(b)}}};
+console.log('c79 verify',JSON.stringify(window.c79.verify));
+</script>
+</body>
+</html>
