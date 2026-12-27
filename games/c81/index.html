@@ -1,0 +1,941 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,minimum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#9aa4b1">
+<title>ここだけ どしゃぶり</title>
+<style>
+*{box-sizing:border-box;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;position:fixed;inset:0;overflow:hidden;overscroll-behavior:none;background:#9aa4b1}
+canvas{display:block;width:100%;height:100%;outline:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#again{position:fixed;right:max(22px,env(safe-area-inset-right));top:max(20px,env(safe-area-inset-top));width:92px;height:92px;padding:0;border:5px solid #fff;border-radius:50%;background:radial-gradient(circle at 35% 30%,#8fe3ff,#1c9fd8 70%);box-shadow:0 6px 0 #0d6b9a,0 10px 22px #0b3a5566;color:#fff;font:bold 60px/76px system-ui,sans-serif;text-shadow:0 3px #0d6b9a;cursor:pointer;animation:bob 1.2s ease-in-out infinite}
+#again:active{transform:translateY(4px) scale(.95)}
+#again[hidden]{display:none}
+@keyframes bob{50%{transform:translateY(-6px)}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="again" hidden>↻</button>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// ============================================================
+//  c81 ここだけ どしゃぶり
+//  町じゅうの雨雲を、たった一人の頭の上にぜんぶ押しつける。
+// ============================================================
+
+// ---------- 物量（数値指定） ----------
+const CLOUD_TOTAL = 24;      // 雨雲の総数
+const HOUSE_N = 12;          // 家の数
+const PEOPLE_N = 5;          // 町の人（押しつけ候補）の数
+const TREE_N = 14;           // 木の数
+const HILL_N = 11;           // 遠くの丘の数
+const RAIN_MAX = 2000;       // 同時に存在できる雨粒の最大数
+const SPLASH_MAX = 600;      // しぶき粒の最大数
+const DUCK_MAX = 4;          // 池に来るアヒルの最大数
+const RIPPLE_PER_POND = 6;   // 池ごとの波紋リング数
+const RAIN_EXP = 1.4;        // 集めるほど猛烈：雨量 = 雲数^1.4（超線形）
+const DROP_STACK = 22;       // 一人に寄せた雲の雨粒/秒 = 22 × 雲数^1.4
+const DROP_FREE = 8;         // ちらばった雲の雨粒/秒   = 8 × 雲数^1.15
+const HEAVY_N = 5;           // ざあざあ段階になる雲数
+const FLIP_N = 9;            // 傘が裏返る雲数
+const FLOAT_N = 14;          // 浮かべる池になる雲数（判定はこの雲数で、浮上は池の量で）
+const POND_K = 2.63;         // 池の到達量 = POND_K × 雲数^1.4
+const POND_FILL_SEC = 2.4;   // 池が到達量まで満ちる時間
+const P_FLOAT = POND_K * Math.pow(13.5, RAIN_EXP);  // 浮かぶのに要る池の量
+const P_DUCK0 = POND_K * Math.pow(16, RAIN_EXP);    // アヒルが来はじめる池の量
+const P_FULL = POND_K * Math.pow(CLOUD_TOTAL, RAIN_EXP);
+const SUN_BLOOM = 7;         // 晴れが合計何秒続くと花が咲くか
+const CLOUD_Y = 7.4;         // ちらばった雲の高さ
+const SNAP_PX = 115;         // 人の上に落とせたとみなす画面距離（1194×834基準）
+const PICK_PX = 92;          // ドラッグ中に巻き込む画面距離
+const FEED_DT = 0.12;        // 雲が1つずつ合体する間隔（秒）
+const PS = 1.2;              // 人の大きさ
+
+// ---------- 基本 ----------
+const D2R = Math.PI / 180;
+const { sin, cos, sqrt, min, max, abs, pow, exp, floor, PI, atan2, hypot } = Math;
+const mr = Math.random;
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const damp = (a, b, r, dt) => a + (b - a) * (1 - exp(-r * dt));
+let seed = 8127;
+function rnd() { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }
+const rr = (a, b) => a + (b - a) * rnd();
+
+const canvas = document.getElementById('c');
+const again = document.getElementById('again');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+const SKY_RAIN = new THREE.Color('#98a2af'), SKY_SUN = new THREE.Color('#86cdfb');
+scene.background = SKY_RAIN.clone();
+scene.fog = new THREE.Fog(SKY_RAIN.clone(), 46, 118);
+const camera = new THREE.PerspectiveCamera(40, 1, 0.5, 300);
+
+// 環境光（PMREMで手続き生成した空から）
+{
+  const pm = new THREE.PMREMGenerator(renderer);
+  const es = new THREE.Scene();
+  const g = new THREE.SphereGeometry(40, 32, 16);
+  const cols = [], pos = g.attributes.position;
+  const top = new THREE.Color('#bfe2ff'), hor = new THREE.Color('#ffffff'), bot = new THREE.Color('#7da867'), c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i) / 40;
+    if (y > 0) c.lerpColors(hor, top, y); else c.lerpColors(hor, bot, min(1, -y * 2));
+    cols.push(c.r, c.g, c.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+  es.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide })));
+  const sunM = new THREE.Mesh(new THREE.SphereGeometry(5, 16, 8), new THREE.MeshBasicMaterial({ color: new THREE.Color(6, 5.6, 5) }));
+  sunM.position.set(14, 28, 12); es.add(sunM);
+  scene.environment = pm.fromScene(es, 0.03).texture;
+  pm.dispose();
+}
+
+const hemi = new THREE.HemisphereLight('#dceeff', '#6d8f55', 0.6);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight('#fff1d8', 1.2);
+sun.position.set(7, 32, 13);
+sun.target.position.set(0, 0, -0.5);
+scene.add(sun, sun.target);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -24, right: 24, top: 20, bottom: -20, near: 4, far: 80 });
+sun.shadow.camera.updateProjectionMatrix();
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.04;
+
+function std(color, rough = 0.8, metal = 0, extra = {}) {
+  return new THREE.MeshStandardMaterial(Object.assign({ color, roughness: rough, metalness: metal, envMapIntensity: 0.75 }, extra));
+}
+function add(parent, geo, mat, x = 0, y = 0, z = 0, cast = true, recv = true) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z); m.castShadow = cast; m.receiveShadow = recv;
+  parent.add(m); return m;
+}
+
+// ---------- 地面と遠景 ----------
+add(scene, new THREE.CylinderGeometry(95, 95, 1, 72), std('#8bcb6a', 0.96), 0, -0.5, 0, false, true);
+{
+  const lawn = add(scene, new THREE.CylinderGeometry(1, 1, 0.04, 72), std('#a4dc80', 0.93), 0, 0.02, -0.6, false, true);
+  lawn.scale.set(19.5, 1, 12.5);
+  const hillMats = [std('#79b85c', 0.95), std('#6aa955', 0.95), std('#88c46a', 0.95)];
+  const hillG = new THREE.SphereGeometry(1, 28, 14);
+  for (let i = 0; i < HILL_N; i++) {
+    const a = (-168 + i * 15.6) * D2R, R = 46 + (i % 3) * 7;
+    const h = add(scene, hillG, hillMats[i % 3], cos(a) * R, -1, sin(a) * R, false, true);
+    h.scale.set(9 + (i % 4) * 2.5, 7 + (i % 3) * 3, 8);
+  }
+}
+
+// ---------- 家（12軒） ----------
+const WALLS = ['#fff1e0', '#e9f6ff', '#fff0f5', '#effbe9', '#fffbe1', '#f3ecff'];
+const ROOFS = ['#ef6c3b', '#d64545', '#3d7fd9', '#7a55d6', '#3f9a52', '#f2a33a'];
+const HOUSE_DEF = [
+  { x: -12.6, z: -8.2, s: 1.0 }, { x: -7.6, z: -8.7, s: 1.05 }, { x: -2.6, z: -8.2, s: 0.95 },
+  { x: 2.6, z: -8.7, s: 1.05 }, { x: 7.6, z: -8.2, s: 1.0 }, { x: 12.6, z: -8.7, s: 0.95 },
+  { x: -7.8, z: 4.6, s: 0.9, ry: 0.15 }, { x: -2.4, z: 0.1, s: 0.9, ry: -0.1 },
+  { x: 3.2, z: -0.7, s: 0.9, ry: 0.1 }, { x: 7.9, z: 4.4, s: 0.9, ry: -0.15 },
+  { x: -4.2, z: 7.7, s: 0.8, ry: 0.05 }, { x: 4.4, z: 7.9, s: 0.8, ry: -0.05 },
+];
+const boxG = new THREE.BoxGeometry(1, 1, 1);
+const potG = new THREE.CylinderGeometry(0.26, 0.19, 0.36, 12);
+const stemG = new THREE.CylinderGeometry(0.045, 0.055, 1, 6); stemG.translate(0, 0.5, 0);
+const petalG = new THREE.CylinderGeometry(0.44, 0.44, 0.05, 14);
+const centerG = new THREE.CylinderGeometry(0.21, 0.21, 0.1, 12);
+const leafG = new THREE.SphereGeometry(0.2, 10, 6);
+const potMat = std('#c8693f', 0.8), stemMat = std('#3f9a3f', 0.7), petalMat = std('#ffd21f', 0.55, 0, { emissive: '#7a5500', emissiveIntensity: 0.15 }), centerMat = std('#7a4a1e', 0.8);
+const houses = [];
+HOUSE_DEF.forEach((d, i) => {
+  const s = d.s, w = 2.6 * s, dep = 2.2 * s, ht = 1.9 * s, rh = 1.3 * s;
+  const g = new THREE.Group(); g.position.set(d.x, 0, d.z); g.rotation.y = d.ry || 0; scene.add(g);
+  const wall = std(WALLS[i % 6], 0.85);
+  const roofCol = new THREE.Color(ROOFS[(i * 5) % 6]);
+  const roofMat = std(roofCol.clone(), 0.72);
+  add(g, boxG, wall, 0, ht / 2, 0).scale.set(w, ht, dep);
+  const rg = new THREE.CylinderGeometry(1, 1, w + 0.45, 3, 1); rg.rotateZ(PI / 2); rg.rotateX(-PI / 2);
+  add(g, rg, roofMat, 0, ht + 0.5 * (rh / 1.5), 0).scale.set(1, rh / 1.5, (dep + 0.5) / 1.732);
+  add(g, boxG, std('#8a5a3b', 0.7), -0.5 * s, 0.48 * s, dep / 2 + 0.02).scale.set(0.55 * s, 0.95 * s, 0.06);
+  const winMat = std('#bfe6ff', 0.15, 0.1, { emissive: '#334455', emissiveIntensity: 0.2 });
+  add(g, boxG, winMat, 0.62 * s, 1.15 * s, dep / 2 + 0.02).scale.set(0.62 * s, 0.55 * s, 0.06);
+  add(g, boxG, std('#9c6b4e', 0.8), w * 0.28, ht + rh * 0.55, -dep * 0.12).scale.set(0.35 * s, rh * 0.8, 0.35 * s);
+  // ひまわり（晴れが溜まると育つ）
+  const fl = new THREE.Group(); fl.position.set(w / 2 + 0.3, 0, dep / 2 + 0.55); g.add(fl);
+  add(fl, potG, potMat, 0, 0.18, 0);
+  const stem = add(fl, stemG, stemMat, 0, 0.32, 0); stem.scale.set(1, 0.01, 1);
+  const leaf1 = add(fl, leafG, stemMat, 0.14, 0.7, 0); leaf1.scale.set(1.2, 0.4, 0.7);
+  const leaf2 = add(fl, leafG, stemMat, -0.14, 0.95, 0); leaf2.scale.set(1.2, 0.4, 0.7);
+  leaf1.visible = leaf2.visible = false;
+  const head = new THREE.Group(); fl.add(head);
+  add(head, petalG, petalMat, 0, 0, 0).rotation.x = PI / 2;
+  add(head, centerG, centerMat, 0, 0, 0.03).rotation.x = PI / 2;
+  head.rotation.x = -0.35; head.scale.setScalar(0.01); head.visible = false;
+  houses.push({ x: d.x, z: d.z, s, g, roofMat, roofCol, roofY: ht + rh * 0.6, stem, head, leaf1, leaf2, sunT: 0, wet: 1, bloom: false });
+});
+
+// ---------- 木（14本） ----------
+{
+  const TREE_POS = [[-15, -3.5], [15, -3.2], [-15.2, 5.5], [15.2, 5.8], [-8.4, -4.9], [-0.2, -4.8], [9.8, -5.2],
+    [-12.8, 7.8], [12.6, 7.8], [-0.2, 8.4], [8.6, 8.8], [-9.0, 8.9], [-15.6, 0.9], [15.6, 1.0]];
+  const trunkG = new THREE.CylinderGeometry(0.17, 0.25, 1.2, 8);
+  const crownG = new THREE.IcosahedronGeometry(1, 1);
+  const trunkMat = std('#8a5a36', 0.9);
+  const crownMats = [std('#4fae4a', 0.85, 0, { flatShading: true }), std('#3f9b45', 0.85, 0, { flatShading: true }), std('#66bf4f', 0.85, 0, { flatShading: true })];
+  for (let i = 0; i < TREE_N; i++) {
+    const [x, z] = TREE_POS[i], s = 0.9 + (i % 3) * 0.15;
+    const g = new THREE.Group(); g.position.set(x, 0, z); scene.add(g);
+    add(g, trunkG, trunkMat, 0, 0.6 * s, 0).scale.setScalar(s);
+    add(g, crownG, crownMats[i % 3], 0, 1.75 * s, 0).scale.setScalar(1.05 * s);
+    add(g, crownG, crownMats[(i + 1) % 3], 0.35 * s, 2.45 * s, 0.1).scale.setScalar(0.65 * s);
+  }
+}
+
+// ---------- 町の人（5人） ----------
+const PEOPLE_DEF = [
+  { x: -10.5, z: 1.6, shirt: '#ff6b6b', hair: '#5c3a21', umb: '#ffa94d', pants: '#495057' },
+  { x: -5.0, z: -3.2, shirt: '#4dabf7', hair: '#2b2b2b', umb: '#f783ac', pants: '#5c4033' },
+  { x: 0.6, z: 2.8, shirt: '#ffd43b', hair: '#8d5524', umb: '#38d9a9', pants: '#364fc7' },
+  { x: 5.8, z: -3.0, shirt: '#69db7c', hair: '#3b2a1a', umb: '#748ffc', pants: '#495057' },
+  { x: 10.8, z: 1.8, shirt: '#b197fc', hair: '#e8a33d', umb: '#ff8787', pants: '#2f4858' },
+];
+const skinMat = std('#ffd9b8', 0.7), eyeMat = std('#1c1c24', 0.3), cheekMat = std('#ff9aa8', 0.7), mouthMat = std('#9b2c3c', 0.6);
+const waterMat = std('#4aa7ea', 0.06, 0.05, { transparent: true, opacity: 0.8, envMapIntensity: 1.2 });
+const stoneMat = std('#d9d2c3', 0.9);
+const pondG = new THREE.CylinderGeometry(1, 1, 1, 48);
+const rippleG = new THREE.TorusGeometry(1, 0.035, 6, 36);
+const people = [];
+PEOPLE_DEF.forEach((d, i) => {
+  add(scene, new THREE.CylinderGeometry(1.7, 1.75, 0.06, 32), stoneMat, d.x, 0.03, d.z, false, true);
+  const g = new THREE.Group(); g.position.set(d.x, 0, d.z); scene.add(g);
+  const inner = new THREE.Group(); inner.scale.setScalar(PS); g.add(inner);
+  const shirt = std(d.shirt, 0.7), pants = std(d.pants, 0.8), hairM = std(d.hair, 0.75);
+  const legG = new THREE.CapsuleGeometry(0.11, 0.3, 4, 8);
+  const legL = add(inner, legG, pants, -0.13, 0.26, 0), legR = add(inner, legG, pants, 0.13, 0.26, 0);
+  add(inner, new THREE.CapsuleGeometry(0.3, 0.38, 6, 12), shirt, 0, 0.86, 0);
+  const headG = new THREE.Group(); headG.position.set(0, 1.58, 0); inner.add(headG);
+  add(headG, new THREE.SphereGeometry(0.4, 24, 16), skinMat, 0, 0, 0);
+  const hair = add(headG, new THREE.SphereGeometry(0.42, 24, 12, 0, PI * 2, 0, PI * 0.47), hairM, 0, 0.03, -0.02);
+  hair.rotation.x = -0.18;
+  const eyeG = new THREE.SphereGeometry(0.058, 10, 8);
+  const eyeL = add(headG, eyeG, eyeMat, -0.14, 0.05, 0.36, false), eyeR = add(headG, eyeG, eyeMat, 0.14, 0.05, 0.36, false);
+  add(headG, new THREE.SphereGeometry(0.06, 8, 6), cheekMat, -0.25, -0.08, 0.3, false).scale.set(1, 0.6, 0.5);
+  add(headG, new THREE.SphereGeometry(0.06, 8, 6), cheekMat, 0.25, -0.08, 0.3, false).scale.set(1, 0.6, 0.5);
+  const mouthO = add(headG, new THREE.TorusGeometry(0.07, 0.026, 6, 14), mouthMat, 0, -0.14, 0.38, false);
+  const mouthS = add(headG, new THREE.TorusGeometry(0.1, 0.026, 6, 14, PI), mouthMat, 0, -0.1, 0.37, false);
+  mouthS.rotation.z = PI;
+  const armG = new THREE.CapsuleGeometry(0.085, 0.34, 4, 8);
+  const armR = new THREE.Group(); armR.position.set(0.33, 1.12, 0); inner.add(armR);
+  add(armR, armG, shirt, 0, -0.24, 0);
+  add(armR, new THREE.SphereGeometry(0.1, 10, 8), skinMat, 0, -0.47, 0);
+  const armL = new THREE.Group(); armL.position.set(-0.33, 1.12, 0); inner.add(armL);
+  add(armL, armG, shirt, 0, -0.24, 0);
+  add(armL, new THREE.SphereGeometry(0.1, 10, 8), skinMat, 0, -0.47, 0);
+  // 傘
+  const umb = new THREE.Group(); umb.position.set(0.52, 0.5, 0.12); inner.add(umb);
+  const umbMat = std(d.umb, 0.55, 0, { side: THREE.DoubleSide });
+  add(umb, new THREE.CylinderGeometry(0.025, 0.025, 1.6, 6), std('#6b4f3a', 0.6), 0, 0.8, 0);
+  const hook = add(umb, new THREE.TorusGeometry(0.1, 0.025, 6, 12, PI), std('#6b4f3a', 0.6), -0.1, 0, 0);
+  hook.rotation.z = PI;
+  const canopy = new THREE.Group(); canopy.position.set(0, 1.62, 0); umb.add(canopy);
+  add(canopy, new THREE.ConeGeometry(1.05, 0.5, 12, 1, true), umbMat, 0, 0, 0);
+  add(canopy, new THREE.SphereGeometry(0.06, 8, 6), std('#ffffff', 0.4), 0, 0.27, 0);
+  // 池・波紋・狙われ印
+  const pond = add(scene, pondG, waterMat, d.x, 0.04, d.z, false, true); pond.visible = false;
+  const ripples = [];
+  for (let r = 0; r < RIPPLE_PER_POND; r++) {
+    const m = new THREE.Mesh(rippleG, new THREE.MeshBasicMaterial({ color: '#eef8ff', transparent: true, opacity: 0 }));
+    m.rotation.x = PI / 2; m.visible = false; scene.add(m);
+    ripples.push({ m, t: r / RIPPLE_PER_POND, x: 0, z: 0 });
+  }
+  const ring = add(scene, new THREE.TorusGeometry(1.35, 0.09, 8, 40), std('#fff07a', 0.4, 0, { emissive: '#ffd000', emissiveIntensity: 0.9, transparent: true, opacity: 0.9 }), d.x, 0.12, d.z, false, false);
+  ring.rotation.x = PI / 2; ring.visible = false;
+  people.push({
+    i, x: d.x, z: d.z, g, inner, headG, hair, eyeL, eyeR, mouthO, mouthS, armR, armL, legL, legR, umb, canopy, pond, ripples, ring,
+    stack: null, count: 0, P: 0, lvl: 0, pondR: 0, heavy: false, flipped: false, floating: false,
+    open: 0, flipT: 0, boatT: 0, jumpY: 0, jumpV: 0, surprise: 0, sneezeT: 2, cheerT: 0, ox: 0, oz: 0, drizzle: false, targeted: false, spin: 0, look: 0,
+  });
+});
+
+// ---------- 雨雲（24個） ----------
+const puffG = new THREE.IcosahedronGeometry(1, 2);
+const PUFFS = [[0, 0, 0, 1.0], [0.95, -0.15, 0.12, 0.78], [-0.95, -0.12, -0.08, 0.8], [0.38, 0.45, -0.18, 0.74], [-0.42, 0.4, 0.22, 0.7], [0.12, -0.18, 0.68, 0.66], [-0.12, -0.14, -0.7, 0.66]];
+const clouds = [];
+for (let k = 0; k < CLOUD_TOTAL; k++) {
+  const g = new THREE.Group(); scene.add(g);
+  const mat = std('#f7f9fc', 0.95, 0, { emissive: '#ffffff', emissiveIntensity: 0.1 });
+  for (const p of PUFFS) add(g, puffG, mat, p[0], p[1], p[2], true, false).scale.setScalar(p[3]);
+  g.rotation.y = k * 1.7;
+  clouds.push({ g, mat, pos: new THREE.Vector3(), s: 1, cluster: null, bob: k * 0.77 });
+}
+// 合体した雲の積み上がり方（下から外へ、上へ＝分厚く）
+const SLOTS = [];
+[[1, 0, 0, 1.0], [4, 1.3, -0.15, 0.92], [4, 0.75, 0.95, 0.9], [4, 2.2, -0.3, 0.82], [4, 1.45, 1.9, 0.95], [4, 1.85, 2.85, 1.0], [3, 2.5, 3.7, 1.05]]
+  .forEach((r, ri) => { for (let j = 0; j < r[0]; j++) { const a = ri * 0.75 + j * 2 * PI / r[0]; SLOTS.push({ x: r[1] * cos(a), y: r[2], z: r[1] * sin(a) * 0.85, s: r[3] }); } });
+const CW = new THREE.Color('#f7f9fc'), CG = new THREE.Color('#a7b0bd'), CD = new THREE.Color('#373e4d');
+function cloudColor(n, out) {
+  const t = clamp((n - 1) / 18);
+  if (t < 0.4) out.lerpColors(CW, CG, t / 0.4); else out.lerpColors(CG, CD, (t - 0.4) / 0.6);
+  return out;
+}
+const stackBaseY = n => 5.9 - 0.5 * min(1, n / CLOUD_TOTAL);
+let clusters = [], cid = 0;
+function newCluster(owner = -1, isStack = false) {
+  const c = { id: cid++, members: [], cx: 0, cy: CLOUD_Y, cz: 0, tx: 0, ty: CLOUD_Y, tz: 0, hx: 0, hz: 0, owner, isStack, held: false, pullTo: null, dead: false, feedT: 0, ph: mr() * 6.28, pulse: 0, rainAcc: 0, col: new THREE.Color('#f7f9fc'), sx: 0, sy: 0 };
+  clusters.push(c); return c;
+}
+const rainR = c => (c.owner >= 0) ? 0.55 + 0.035 * c.members.length : 1.0 + 0.3 * sqrt(c.members.length);
+// 人に押しつけた雲の雨は、雲の中心でなくその人の真上に細い柱で降る
+const rainCX = c => c.owner >= 0 ? people[c.owner].x + people[c.owner].ox : c.cx;
+const rainCZ = c => c.owner >= 0 ? people[c.owner].z + people[c.owner].oz : c.cz;
+
+// ---------- 雨粒・しぶき（InstancedMesh：実ジオメトリ） ----------
+const dropMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.035, 0.035, 1, 5, 1), std('#a9cfff', 0.15, 0, { transparent: true, opacity: 0.72 }), RAIN_MAX);
+dropMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); dropMesh.frustumCulled = false; dropMesh.count = 0; dropMesh.castShadow = false;
+scene.add(dropMesh);
+const DX = new Float32Array(RAIN_MAX), DY = new Float32Array(RAIN_MAX), DZ = new Float32Array(RAIN_MAX), DV = new Float32Array(RAIN_MAX), DL = new Float32Array(RAIN_MAX), DK = new Float32Array(RAIN_MAX);
+let nDrops = 0;
+const splashMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.06, 6, 4), std('#dff0ff', 0.2, 0, { transparent: true, opacity: 0.85 }), SPLASH_MAX);
+splashMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); splashMesh.frustumCulled = false; splashMesh.count = 0;
+scene.add(splashMesh);
+const SX = new Float32Array(SPLASH_MAX), SY = new Float32Array(SPLASH_MAX), SZ = new Float32Array(SPLASH_MAX), SVX = new Float32Array(SPLASH_MAX), SVY = new Float32Array(SPLASH_MAX), SVZ = new Float32Array(SPLASH_MAX), SL = new Float32Array(SPLASH_MAX);
+let nSplash = 0;
+function splash(x, y, z, k = 1, up = 2.2) {
+  for (let j = 0; j < k && nSplash < SPLASH_MAX; j++) {
+    const a = mr() * 6.28, sp = 0.6 + mr() * 1.2;
+    SX[nSplash] = x; SY[nSplash] = y; SZ[nSplash] = z; SVX[nSplash] = cos(a) * sp; SVZ[nSplash] = sin(a) * sp; SVY[nSplash] = up * (0.6 + mr() * 0.7); SL[nSplash] = 0.35 + mr() * 0.2; nSplash++;
+  }
+}
+
+// ---------- アヒル・虹・ヒントの手 ----------
+const ducks = [];
+{
+  const yel = std('#ffd43b', 0.6), ora = std('#ff922b', 0.5);
+  for (let k = 0; k < DUCK_MAX; k++) {
+    const g = new THREE.Group(); scene.add(g); g.visible = false;
+    add(g, new THREE.SphereGeometry(0.36, 16, 12), yel, 0, 0.28, 0).scale.set(1, 0.82, 1.3);
+    add(g, new THREE.SphereGeometry(0.24, 14, 10), yel, 0, 0.62, 0.32);
+    const beak = add(g, new THREE.ConeGeometry(0.09, 0.22, 8), ora, 0, 0.58, 0.58); beak.rotation.x = PI / 2;
+    add(g, new THREE.SphereGeometry(0.035, 6, 4), eyeMat, 0.11, 0.68, 0.5, false);
+    add(g, new THREE.SphereGeometry(0.035, 6, 4), eyeMat, -0.11, 0.68, 0.5, false);
+    add(g, new THREE.ConeGeometry(0.12, 0.25, 6), yel, 0, 0.42, -0.45).rotation.x = -2.2;
+    ducks.push({ g, st: 0, x: 0, z: 0, a: k * PI / 2, ph: k * 1.3 });
+  }
+}
+const rainbow = new THREE.Group(); scene.add(rainbow); rainbow.visible = false;
+['#ff5f5f', '#ffa94d', '#ffe066', '#69db7c', '#4dabf7', '#748ffc', '#b197fc'].forEach((c, i) => {
+  const m = new THREE.Mesh(new THREE.TorusGeometry(9.2 - i * 0.36, 0.18, 8, 80, PI), std(c, 0.4, 0, { emissive: c, emissiveIntensity: 0.6, transparent: true, opacity: 0.82 }));
+  rainbow.add(m);
+});
+const hand = new THREE.Group(); scene.add(hand); hand.visible = false;
+{
+  const hm = std('#ffffff', 0.5, 0, { transparent: true, opacity: 0.85, emissive: '#ffffff', emissiveIntensity: 0.25 });
+  add(hand, new THREE.SphereGeometry(0.5, 16, 12), hm, 0, 0, 0, false, false).scale.set(1, 1.1, 0.55);
+  const f = add(hand, new THREE.CapsuleGeometry(0.15, 0.75, 4, 8), hm, -0.12, -0.75, 0.05, false, false); f.rotation.z = -0.15;
+  const th = add(hand, new THREE.CapsuleGeometry(0.13, 0.35, 4, 8), hm, 0.45, -0.2, 0.05, false, false); th.rotation.z = 0.9;
+  hand.userData.mat = hm;
+}
+
+// ---------- 音（WebAudioで合成） ----------
+let ac = null, master = null, noiseBuf = null, rainGain = null, rainFilter = null;
+function audioInit() {
+  if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+  try {
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    master = ac.createGain(); master.gain.value = 0.75; master.connect(ac.destination);
+    noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = mr() * 2 - 1;
+    const src = ac.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    rainFilter = ac.createBiquadFilter(); rainFilter.type = 'lowpass'; rainFilter.frequency.value = 900;
+    rainGain = ac.createGain(); rainGain.gain.value = 0;
+    src.connect(rainFilter).connect(rainGain).connect(master); src.start();
+  } catch (e) { ac = null; }
+}
+function blip(f0, dur, type = 'sine', vol = 0.2, f1 = 0, delay = 0) {
+  if (!ac) return;
+  const t = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(f0, t);
+  if (f1) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.012); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(master); o.start(t); o.stop(t + dur + 0.03);
+}
+function noise(dur, vol, freq, q = 1, delay = 0) {
+  if (!ac) return;
+  const t = ac.currentTime + delay, s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  s.buffer = noiseBuf; f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = q;
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  s.connect(f).connect(g).connect(master); s.start(t, mr() * 1.5); s.stop(t + dur + 0.03);
+}
+const sfx = {
+  pick() { blip(520, 0.1, 'sine', 0.16, 780); },
+  pof() { blip(320, 0.14, 'sine', 0.2, 150); noise(0.1, 0.06, 700); },
+  whoosh() { noise(0.3, 0.1, 1400, 0.7); },
+  feed(n) { const f = 196 + n * 36; blip(f, 0.18, 'triangle', 0.2, f * 1.03); blip(f * 0.5, 0.12, 'sine', 0.12, f * 0.35); },
+  flip() { blip(260, 0.45, 'square', 0.07, 1300); blip(900, 0.18, 'sine', 0.18, 420, 0.42); noise(0.12, 0.1, 2500, 2, 0.4); },
+  float() { blip(1000, 0.3, 'sine', 0.18, 280); for (let i = 0; i < 4; i++) blip(500 + i * 180, 0.08, 'sine', 0.1, 900 + i * 200, 0.3 + i * 0.09); },
+  bloom() { blip(1320, 0.14, 'sine', 0.07, 1760); },
+  duck() { blip(430, 0.1, 'square', 0.06, 330); blip(430, 0.1, 'square', 0.06, 330, 0.14); },
+  sneeze() { blip(820, 0.08, 'triangle', 0.08, 500); noise(0.22, 0.12, 3000, 0.8, 0.1); },
+  fanfare() { [523, 659, 784, 1046, 1318].forEach((f, i) => blip(f, 0.35, 'triangle', 0.16, f, i * 0.13)); },
+  partial() { [523, 659, 587].forEach((f, i) => blip(f, 0.3, 'triangle', 0.14, f, i * 0.16)); },
+  fizzle() { [440, 392, 349].forEach((f, i) => blip(f, 0.32, 'triangle', 0.13, f * 0.97, i * 0.2)); },
+};
+
+// ---------- 状態（品定め用に公開） ----------
+const S = {
+  phase: 'play', stage: 1, endState: null, round: 0,
+  freeClouds: CLOUD_TOTAL, freeClusters: CLOUD_TOTAL,
+  counts: [0, 0, 0, 0, 0], pond: [0, 0, 0, 0, 0], pondLevel: [0, 0, 0, 0, 0],
+  heavy: [false, false, false, false, false], flipped: [false, false, false, false, false], floating: [false, false, false, false, false],
+  sunnyHouses: 0, flowersBloomed: 0, skyClear: 0, ducks: 0, rainbow: 0, drops: 0,
+  drags: 0, merges: 0, attaches: 0, lastInput: null, events: [],
+};
+function log(ev, data = {}) { S.events.push(Object.assign({ t: +now.toFixed(2), ev }, data)); if (S.events.length > 80) S.events.shift(); }
+function judge(counts) {
+  const m = Math.max(...counts);
+  if (m === CLOUD_TOTAL) return 'S_HITORI';      // ぜんぶ一人：成立
+  if (m >= FLOAT_N) return 'S_UKU';               // ほとんど一人：浮くけど他でも降る
+  return 'S_BARABARA';                            // ばらまき：だれも浮かない（不成立）
+}
+
+// ---------- 画面座標 ----------
+let W = 1194, H = 834, pxs = 1, baseDist = 30;
+const _v = new THREE.Vector3();
+function toScreen(x, y, z) { _v.set(x, y, z).project(camera); return [(_v.x + 1) * 0.5 * W, (1 - _v.y) * 0.5 * H]; }
+function distSeg(px, py, a, b) {
+  const vx = b[0] - a[0], vy = b[1] - a[1], L2 = vx * vx + vy * vy || 1;
+  const t = clamp(((px - a[0]) * vx + (py - a[1]) * vy) / L2);
+  return hypot(px - (a[0] + vx * t), py - (a[1] + vy * t));
+}
+// 入力(x,y)が「誰の真上か」を条件式で直接評価する
+function snapPerson(x, y) {
+  let best = -1, bd = Infinity;
+  for (const p of people) {
+    const n = p.count;
+    const feet = toScreen(p.x + p.ox, 0, p.z + p.oz), top = toScreen(p.x + p.ox, stackBaseY(n) + 1.4, p.z + p.oz);
+    const d = distSeg(x, y, feet, top);
+    if (d < bd) { bd = d; best = p.i; }
+  }
+  return { i: bd < SNAP_PX * pxs ? best : -1, d: bd, nearest: best };
+}
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -CLOUD_Y), hit = new THREE.Vector3();
+function pointerToPlane(x, y) {
+  ndc.set(x / W * 2 - 1, -(y / H) * 2 + 1); ray.setFromCamera(ndc, camera);
+  return ray.ray.intersectPlane(plane, hit);
+}
+const BX0 = -14, BX1 = 14, BZ0 = -9.6, BZ1 = 7.2;
+
+// ---------- 入力（タップとドラッグのみ） ----------
+let held = null, pid = null, dragMerges = 0, lastActive = 0, snapPreview = -1;
+const pointer = { x: 0, y: 0 };
+function freeOK(c) { return !c.dead && c.owner < 0 && !c.held && !c.pullTo && !c.isStack && c.members.length > 0; }
+function pickNearestFree(x, y) {
+  let best = null, bd = Infinity;
+  for (const c of clusters) if (freeOK(c)) {
+    const s = toScreen(c.cx, c.cy + 0.6, c.cz), d = hypot(s[0] - x, s[1] - y);
+    if (d < bd) { bd = d; best = c; }
+  }
+  return best;
+}
+function updateHeldTarget() {
+  if (!held) return;
+  const h = pointerToPlane(pointer.x, pointer.y);
+  if (h) { held.tx = clamp(h.x, BX0, BX1); held.tz = clamp(h.z, BZ0, BZ1); }
+  const sp = snapPerson(pointer.x, pointer.y);
+  snapPreview = sp.i;
+  if (sp.i >= 0) { const p = people[sp.i]; held.tx = lerp(held.tx, p.x, 0.5); held.tz = lerp(held.tz, p.z, 0.5); }
+}
+function onDown(x, y) {
+  lastActive = now; pointer.x = x; pointer.y = y;
+  if (S.phase !== 'play') return;
+  const c = pickNearestFree(x, y);
+  if (!c) return;
+  held = c; c.held = true; dragMerges = 0; S.drags++;
+  updateHeldTarget(); sfx.pick();
+}
+function onMove(x, y) { pointer.x = x; pointer.y = y; lastActive = now; if (held) updateHeldTarget(); }
+function onUp(x, y) {
+  pointer.x = x; pointer.y = y; lastActive = now;
+  if (!held) return;
+  updateHeldTarget();
+  const sp = snapPerson(x, y);                 // 入力(x,y) → 距離 d → 分岐
+  S.lastInput = { x: Math.round(x), y: Math.round(y), target: sp.i, d: Math.round(sp.d), clouds: held.members.length };
+  held.held = false;
+  if (sp.i >= 0) {                              // d < SNAP_PX：その人に押しつける
+    held.owner = sp.i; S.attaches++; sfx.whoosh();
+    log('attach', { person: sp.i, clouds: held.members.length });
+  } else {                                      // 外れ：その場で雲だまりになる＋必ず1つは寄ってくる
+    held.hx = held.tx; held.hz = held.tz;
+    if (dragMerges === 0) pullNearestInto(held);
+    log('heap', { clouds: held.members.length });
+  }
+  held = null; snapPreview = -1;
+}
+function pullNearestInto(t) {
+  let best = null, bd = Infinity;
+  for (const c of clusters) if (c !== t && freeOK(c)) { const d = hypot(c.cx - t.cx, c.cz - t.cz); if (d < bd) { bd = d; best = c; } }
+  if (best) { best.pullTo = t; S.merges++; }
+}
+canvas.addEventListener('pointerdown', e => { audioInit(); if (pid !== null) return; pid = e.pointerId; try { canvas.setPointerCapture(pid); } catch (_) { } onDown(e.clientX, e.clientY); });
+canvas.addEventListener('pointermove', e => { if (e.pointerId === pid) onMove(e.clientX, e.clientY); });
+const upH = e => { if (e.pointerId !== pid) return; pid = null; onUp(e.clientX, e.clientY); };
+canvas.addEventListener('pointerup', upH);
+canvas.addEventListener('pointercancel', upH);
+again.addEventListener('pointerdown', e => { e.stopPropagation(); audioInit(); reset(); });
+
+// ---------- 初期化／やりなおし ----------
+let now = 0, endT = 0, victim = -1, skyS = 0, hintT = 0, rbT = 0;
+const cam = { yaw: 0, pitch: 36 * D2R, dist: 30, tx: 0, ty: 1.2, tz: -0.6 };
+function reset() {
+  S.round++;
+  seed = 8127 + (S.round - 1) * 977;
+  clusters = []; cid = 0; held = null; pid = null; snapPreview = -1;
+  nDrops = 0; nSplash = 0;
+  for (const p of people) {
+    Object.assign(p, { count: 0, P: 0, lvl: 0, pondR: 0, heavy: false, flipped: false, floating: false, open: 0, flipT: 0, boatT: 0, jumpY: 0, jumpV: 0, surprise: 0, sneezeT: 1 + p.i * 0.4, cheerT: p.i * 0.2, ox: 0, oz: 0, spin: 0, look: 0 });
+    p.stack = newCluster(p.i, true);
+    p.stack.cx = p.stack.tx = p.x; p.stack.cz = p.stack.tz = p.z; p.stack.cy = p.stack.ty = stackBaseY(0);
+    p.pond.visible = false; p.ring.visible = false; p.ripples.forEach(r => r.m.visible = false);
+    p.umb.position.set(0.52, 0.5, 0.12); p.canopy.scale.set(0.18, 1.5, 0.18); p.canopy.rotation.set(0, 0, 0);
+    p.hair.scale.set(1, 1, 1);
+  }
+  // 雲の配置：12個は家の真上、残り12個は町じゅうにばらまく
+  const placed = [];
+  for (let k = 0; k < CLOUD_TOTAL; k++) {
+    let x, z;
+    if (k < HOUSE_N) { const h = houses[k]; x = h.x + rr(-0.6, 0.6); z = h.z + 1.0 + rr(-0.4, 0.4); }
+    else {
+      let tries = 0;
+      do { x = rr(-12.5, 12.5); z = rr(-6.5, 6.2); tries++; } while (tries < 300 && placed.some(q => hypot(q[0] - x, q[1] - z) < 2.9));
+    }
+    placed.push([x, z]);
+    const c = newCluster(-1, false);
+    c.cx = c.tx = c.hx = x; c.cz = c.tz = c.hz = z; c.cy = c.ty = CLOUD_Y + rr(-0.3, 0.3);
+    const m = clouds[k]; m.cluster = c; c.members.push(m);
+    m.pos.set(x, c.cy, z); m.s = 1; m.mat.color.copy(CW);
+    m.g.position.copy(m.pos);
+  }
+  for (const h of houses) { h.sunT = 0; h.wet = 1; h.bloom = false; h.stem.scale.y = 0.01; h.head.visible = false; h.head.scale.setScalar(0.01); h.leaf1.visible = h.leaf2.visible = false; }
+  for (const d of ducks) { d.st = 0; d.g.visible = false; }
+  rainbow.visible = false; rbT = 0;
+  Object.assign(S, { phase: 'play', stage: 1, endState: null, freeClouds: CLOUD_TOTAL, freeClusters: CLOUD_TOTAL, sunnyHouses: 0, flowersBloomed: 0, skyClear: 0, ducks: 0, rainbow: 0, drops: 0, drags: 0, merges: 0, attaches: 0, lastInput: null, events: [] });
+  S.counts.fill(0); S.pond.fill(0); S.pondLevel.fill(0); S.heavy.fill(false); S.flipped.fill(false); S.floating.fill(false);
+  endT = 0; victim = -1; skyS = 0; lastActive = now; hintT = 0;
+  again.hidden = true;
+  log('start', { round: S.round });
+}
+
+// ---------- 合体 ----------
+function mergeInto(a, b) {
+  for (const m of b.members) { m.cluster = a; a.members.push(m); }
+  b.members.length = 0; b.dead = true; a.pulse = 1;
+  sfx.pof(); log('merge', { into: a.id, n: a.members.length });
+}
+function feedOne(c, p) {
+  const m = c.members.pop();
+  if (!m) return;
+  m.cluster = p.stack; p.stack.members.push(m); p.stack.pulse = 1;
+  p.count = p.stack.members.length;
+  if (!p.floating) { p.jumpV = max(p.jumpV, 3.2 + 0.08 * p.count); }
+  p.surprise = 0.9;
+  sfx.feed(p.count);
+  log('feed', { person: p.i, count: p.count });
+  if (c.members.length === 0) c.dead = true;
+}
+
+// ---------- 雨の当たる高さ ----------
+function killY(x, z) {
+  for (const p of people) {
+    const dx = x - (p.x + p.ox), dz = z - (p.z + p.oz), d2 = dx * dx + dz * dz;
+    if (!p.floating && p.open > 0.6 && p.flipT < 0.5 && d2 < 1.15 * 1.15 * PS * PS) return (p.jumpY + (0.5 + 1.62 + 0.25) * PS);
+    if (p.floating && d2 < 0.7) return p.lvl + 1.6 * PS;
+    if (p.pondR > 0.3 && d2 < p.pondR * p.pondR) return 0.04 + p.lvl + 0.04;
+  }
+  for (const h of houses) if (abs(x - h.x) < 1.45 * h.s && abs(z - h.z) < 1.25 * h.s) return h.roofY;
+  return 0.05;
+}
+
+// ---------- 更新 ----------
+const tmpC = new THREE.Color();
+function update(dt) {
+  // --- 雲のかたまり ---
+  if (held) {
+    const hs = toScreen(held.cx, held.cy + 0.6, held.cz);
+    const pr = (PICK_PX + 14 * sqrt(held.members.length)) * pxs;
+    for (const c of clusters) if (freeOK(c) && c !== held) {
+      const s = toScreen(c.cx, c.cy + 0.6, c.cz);
+      if (hypot(s[0] - hs[0], s[1] - hs[1]) < pr || hypot(s[0] - pointer.x, s[1] - pointer.y) < pr) { c.pullTo = held; dragMerges++; S.merges++; }
+    }
+  }
+  for (const c of clusters) {
+    if (c.dead) continue;
+    const n = c.members.length;
+    let rate = 1.5;
+    if (c.isStack) {
+      const p = people[c.owner]; c.tx = p.x + p.ox; c.tz = p.z + p.oz - (0.8 + 0.07 * n); c.ty = stackBaseY(n); rate = 3;
+    } else if (c.held) {
+      c.ty = CLOUD_Y + 0.5; rate = 9;
+    } else if (c.pullTo) {
+      const t = c.pullTo;
+      if (t.dead) { c.pullTo = null; if (t.owner >= 0) c.owner = t.owner; else { c.hx = c.cx; c.hz = c.cz; } }
+      else {
+        c.tx = t.cx; c.ty = t.cy; c.tz = t.cz; rate = 4.5;
+        if (hypot(c.cx - t.cx, c.cy - t.cy, c.cz - t.cz) < 1.3 + 0.3 * sqrt(n + t.members.length)) mergeInto(t, c);
+      }
+    } else if (c.owner >= 0) {
+      const p = people[c.owner]; c.tx = p.x + p.ox; c.tz = p.z + p.oz - (0.8 + 0.07 * p.count); c.ty = stackBaseY(p.count) + 1.2; rate = 3.6;
+      if (hypot(c.cx - c.tx, c.cz - c.tz) < 3.2) { c.feedT -= dt; if (c.feedT <= 0) { feedOne(c, p); c.feedT = FEED_DT; } }
+    } else {
+      c.tx = c.hx + 0.5 * sin(now * 0.23 + c.ph); c.tz = c.hz + 0.35 * sin(now * 0.31 + c.ph * 1.3); c.ty = CLOUD_Y + 0.15 * sin(now * 0.5 + c.ph);
+    }
+    if (c.dead) continue;
+    c.cx = damp(c.cx, c.tx, rate, dt); c.cy = damp(c.cy, c.ty, rate, dt); c.cz = damp(c.cz, c.tz, rate, dt);
+    c.pulse = max(0, c.pulse - dt * 2.5);
+  }
+  clusters = clusters.filter(c => !c.dead);
+  // --- 雲ひとつひとつ（黒く・分厚く） ---
+  for (const c of clusters) {
+    const n = c.members.length; if (!n) continue;
+    cloudColor(n, c.col);
+    const g = 1 + 0.012 * n, puff = (c.held ? 1.08 : 1) * (1 + 0.12 * c.pulse);
+    const dark = clamp((n - 1) / 18);
+    for (let k = 0; k < n; k++) {
+      const m = c.members[k], sl = SLOTS[k];
+      const tx = c.cx + sl.x * g * puff, ty = c.cy + sl.y * g, tz = c.cz + sl.z * g * puff;
+      const r = c.held ? 11 : 6;
+      m.pos.x = damp(m.pos.x, tx, r, dt); m.pos.y = damp(m.pos.y, ty, r, dt); m.pos.z = damp(m.pos.z, tz, r, dt);
+      m.g.position.set(m.pos.x, m.pos.y + 0.12 * sin(now * 1.3 + m.bob), m.pos.z);
+      m.s = damp(m.s, sl.s * (0.8 + 0.024 * n) * puff, 5, dt);
+      m.g.scale.setScalar(m.s);
+      m.mat.color.lerp(c.col, 1 - exp(-4 * dt));
+      m.mat.emissiveIntensity = damp(m.mat.emissiveIntensity, 0.12 * (1 - dark) + 0.01, 4, dt);
+    }
+  }
+  // --- 人：雲数 → 雨 → 傘 → 池 → 浮く（連鎖） ---
+  let maxCount = 0, maxI = -1;
+  for (const p of people) {
+    const n = p.count;
+    if (n > maxCount) { maxCount = n; maxI = p.i; }
+    const Pt = POND_K * pow(n, RAIN_EXP);
+    if (p.P < Pt) p.P = min(Pt, p.P + POND_K * pow(n, RAIN_EXP) / POND_FILL_SEC * dt);     // 池＝雨の積分
+    if (!p.heavy && n >= HEAVY_N) { p.heavy = true; log('heavy', { person: p.i }); }
+    if (!p.flipped && n >= FLIP_N) { p.flipped = true; p.spin = 1; p.jumpV = 6; sfx.flip(); log('flip', { person: p.i }); }
+    if (!p.floating && p.flipped && p.P >= P_FLOAT) { p.floating = true; p.jumpV = 0; sfx.float(); splash(p.x, p.lvl + 0.1, p.z, 30, 4); log('float', { person: p.i, pond: +p.P.toFixed(1) }); }
+    const sq = sqrt(p.P);
+    p.pondR = damp(p.pondR, 0.32 * sq, 3, dt); p.lvl = damp(p.lvl, 0.045 * sq, 3, dt);
+    p.pond.visible = p.pondR > 0.12;
+    p.pond.scale.set(p.pondR, 0.04 + p.lvl, p.pondR); p.pond.position.y = (0.04 + p.lvl) / 2 + 0.005;
+    // 頭上の雨（ちらばった雲も）
+    p.drizzle = n > 0 || clusters.some(c => c.owner < 0 && c.members.length && hypot(c.cx - p.x, c.cz - p.z) < rainR(c) + 0.4) || clusters.some(c => !c.isStack && c.owner === p.i);
+    p.targeted = !!held && snapPreview === p.i;
+    // 波紋
+    for (const r of p.ripples) {
+      r.t += dt * (0.9 + 0.04 * n);
+      if (r.t > 1) { r.t -= 1; const a = mr() * 6.28, rad = sqrt(mr()) * p.pondR * 0.85; r.x = p.x + cos(a) * rad; r.z = p.z + sin(a) * rad; }
+      const on = p.pondR > 0.5 && n > 0;
+      r.m.visible = on;
+      if (on) { const s = 0.1 + (0.35 + 0.02 * n) * r.t; r.m.scale.set(s, s, s); r.m.position.set(r.x, 0.06 + p.lvl, r.z); r.m.material.opacity = (1 - r.t) * 0.6; }
+    }
+  }
+  // --- 家：雨が止む → 晴れが溜まる → ひまわりが咲く（連鎖） ---
+  let sunny = 0, bloomed = 0;
+  for (const h of houses) {
+    let rain = false;
+    for (const c of clusters) if (c.members.length && hypot(rainCX(c) - h.x, rainCZ(c) - h.z) < rainR(c) + 1.1 * h.s) { rain = true; break; }
+    if (!rain) { sunny++; h.sunT += dt; }
+    h.wet = damp(h.wet, rain ? 1 : 0, rain ? 3 : 0.5, dt);
+    h.roofMat.roughness = lerp(0.72, 0.22, h.wet);
+    h.roofMat.color.copy(h.roofCol).multiplyScalar(lerp(1, 0.72, h.wet));
+    const gg = clamp(h.sunT / SUN_BLOOM);
+    h.stem.scale.y = 0.01 + 1.35 * gg;
+    h.leaf1.visible = gg > 0.3; h.leaf2.visible = gg > 0.55;
+    h.head.visible = gg > 0.6;
+    h.head.position.y = 0.32 + 1.35 * gg + 0.05;
+    h.head.scale.setScalar(damp(h.head.scale.x, gg >= 1 ? 1 : 0.35 * clamp((gg - 0.6) / 0.4), 6, dt) || 0.01);
+    if (!h.bloom && gg >= 1) { h.bloom = true; sfx.bloom(); log('bloom', { house: houses.indexOf(h) }); }
+    if (h.bloom) bloomed++;
+  }
+  // --- 雨粒 ---
+  let totalRate = 0;
+  for (const c of clusters) {
+    const n = c.members.length; if (!n) continue;
+    const onPerson = c.owner >= 0;
+    const rate = onPerson ? DROP_STACK * pow(n, RAIN_EXP) : DROP_FREE * pow(n, 1.15);
+    totalRate += rate;
+    c.rainAcc += rate * dt;
+    const R = rainR(c), g = 1 + 0.012 * n, bottom = c.cy - 0.5 * g;
+    while (c.rainAcc >= 1) {
+      c.rainAcc -= 1;
+      if (nDrops >= RAIN_MAX) { c.rainAcc = 0; break; }
+      const a = mr() * 6.28, rad = sqrt(mr()) * R;
+      const x = rainCX(c) + cos(a) * rad, z = rainCZ(c) + sin(a) * rad;
+      DX[nDrops] = x; DZ[nDrops] = z; DY[nDrops] = bottom - mr() * 0.6;
+      DV[nDrops] = 14 + (onPerson ? 0.4 * n : 0) + mr() * 3;
+      DL[nDrops] = 0.32 + (onPerson ? 0.028 * n : 0.02 * n);
+      DK[nDrops] = killY(x, z);
+      nDrops++;
+    }
+  }
+  const dA = dropMesh.instanceMatrix.array;
+  for (let i = 0; i < nDrops; i++) {
+    DY[i] -= DV[i] * dt;
+    if (DY[i] <= DK[i]) {
+      if (mr() < 0.3) splash(DX[i], DK[i], DZ[i], 1, 2);
+      nDrops--;
+      DX[i] = DX[nDrops]; DY[i] = DY[nDrops]; DZ[i] = DZ[nDrops]; DV[i] = DV[nDrops]; DL[i] = DL[nDrops]; DK[i] = DK[nDrops];
+      i--; continue;
+    }
+  }
+  for (let i = 0; i < nDrops; i++) {
+    const o = i * 16;
+    dA[o] = 1; dA[o + 1] = 0; dA[o + 2] = 0; dA[o + 3] = 0;
+    dA[o + 4] = 0; dA[o + 5] = DL[i]; dA[o + 6] = 0; dA[o + 7] = 0;
+    dA[o + 8] = 0; dA[o + 9] = 0; dA[o + 10] = 1; dA[o + 11] = 0;
+    dA[o + 12] = DX[i]; dA[o + 13] = DY[i] + DL[i] * 0.5; dA[o + 14] = DZ[i]; dA[o + 15] = 1;
+  }
+  dropMesh.count = nDrops; dropMesh.instanceMatrix.needsUpdate = true;
+  const sA = splashMesh.instanceMatrix.array;
+  for (let i = 0; i < nSplash; i++) {
+    SL[i] -= dt; SVY[i] -= 12 * dt; SX[i] += SVX[i] * dt; SY[i] += SVY[i] * dt; SZ[i] += SVZ[i] * dt;
+    if (SL[i] <= 0) {
+      nSplash--; SX[i] = SX[nSplash]; SY[i] = SY[nSplash]; SZ[i] = SZ[nSplash]; SVX[i] = SVX[nSplash]; SVY[i] = SVY[nSplash]; SVZ[i] = SVZ[nSplash]; SL[i] = SL[nSplash];
+      i--; continue;
+    }
+  }
+  for (let i = 0; i < nSplash; i++) {
+    const o = i * 16, s = clamp(SL[i] * 3, 0.2, 1);
+    sA[o] = s; sA[o + 1] = 0; sA[o + 2] = 0; sA[o + 3] = 0; sA[o + 4] = 0; sA[o + 5] = s; sA[o + 6] = 0; sA[o + 7] = 0;
+    sA[o + 8] = 0; sA[o + 9] = 0; sA[o + 10] = s; sA[o + 11] = 0; sA[o + 12] = SX[i]; sA[o + 13] = SY[i]; sA[o + 14] = SZ[i]; sA[o + 15] = 1;
+  }
+  splashMesh.count = nSplash; splashMesh.instanceMatrix.needsUpdate = true;
+  if (ac && rainGain) {
+    rainGain.gain.setTargetAtTime(min(0.5, 0.04 + totalRate / 3500), ac.currentTime, 0.25);
+    rainFilter.frequency.setTargetAtTime(700 + min(3000, totalRate * 1.3), ac.currentTime, 0.3);
+  }
+  // --- 空：ちらばった雲が減るほど晴れる ---
+  let freeClouds = 0, freeClusters = 0;
+  for (const c of clusters) if (c.owner < 0 && !c.isStack && c.members.length) { freeClouds += c.members.length; freeClusters++; }
+  const clear = 1 - freeClouds / CLOUD_TOTAL;
+  skyS = damp(skyS, clear, 1.4, dt);
+  scene.background.lerpColors(SKY_RAIN, SKY_SUN, skyS); scene.fog.color.copy(scene.background);
+  sun.intensity = lerp(0.75, 2.7, skyS); hemi.intensity = lerp(0.55, 0.95, skyS);
+  sun.color.setRGB(lerp(0.85, 1, skyS), lerp(0.88, 0.95, skyS), lerp(0.95, 0.84, skyS));
+  renderer.toneMappingExposure = lerp(0.92, 1.08, skyS);
+
+  // --- 結末の判定（雲がぜんぶ誰かの上に乗ったとき：入力の配り方だけで分岐） ---
+  if (S.phase === 'play' && !held && clusters.every(c => c.isStack)) {
+    S.phase = 'end'; endT = 0;
+    S.endState = judge(people.map(p => p.count));
+    victim = maxI;
+    log('end', { state: S.endState, counts: people.map(p => p.count) });
+    if (S.endState === 'S_HITORI') sfx.fanfare(); else if (S.endState === 'S_UKU') sfx.partial(); else sfx.fizzle();
+  }
+  if (S.phase === 'end') endT += dt;
+
+  // --- 人のアニメーション ---
+  for (const p of people) updatePerson(p, dt, maxI, maxCount);
+
+  // --- アヒル：浮かぶほどの池 → アヒルが来る（連鎖） ---
+  let duckHost = null;
+  for (const p of people) if (p.floating && (!duckHost || p.P > duckHost.P)) duckHost = p;
+  const want = duckHost ? clamp(floor((duckHost.P - P_DUCK0) / ((P_FULL - P_DUCK0) / DUCK_MAX)) + 1, 0, DUCK_MAX) : 0;
+  let duckN = 0;
+  ducks.forEach((d, k) => {
+    if (k < want && d.st === 0) { d.st = 1; d.g.visible = true; d.x = (k % 2 ? 17 : -17); d.z = duckHost.z + (k - 1.5) * 1.5; d.host = duckHost; sfx.duck(); log('duck', { k }); }
+    if (d.st === 0) return;
+    duckN++;
+    const hp = d.host, R = max(0.8, hp.pondR * 0.66);
+    const gx = hp.x + cos(d.a) * R, gz = hp.z + sin(d.a) * R;
+    if (d.st === 1) {
+      const dx = gx - d.x, dz = gz - d.z, L = hypot(dx, dz);
+      if (L < 0.3) d.st = 2; else { const sp = min(L, 4.2 * dt); d.x += dx / L * sp; d.z += dz / L * sp; d.g.rotation.y = atan2(dx, dz); }
+      d.g.rotation.z = 0.15 * sin(now * 12 + d.ph);
+    } else {
+      d.a += dt * 0.4; d.x = gx; d.z = gz; d.g.rotation.y = atan2(-sin(d.a), cos(d.a)) ; d.g.rotation.z = 0.05 * sin(now * 3 + d.ph);
+    }
+    const inPond = hypot(d.x - hp.x, d.z - hp.z) < hp.pondR;
+    d.g.position.set(d.x, inPond ? 0.04 + hp.lvl - 0.12 + 0.04 * sin(now * 2.5 + d.ph) : abs(sin(now * 12 + d.ph)) * 0.08, d.z);
+  });
+  // --- 虹（ぜんぶ一人に押しつけて、浮かんだときだけ） ---
+  if (S.endState === 'S_HITORI' && victim >= 0 && people[victim].floating) {
+    rbT = min(1, rbT + dt * 0.45);
+    if (!rainbow.visible) { rainbow.visible = true; log('rainbow', {}); }
+    const v = people[victim];
+    rainbow.position.set(v.x, -0.8, v.z - 2.6); rainbow.rotation.y = cam.yaw;
+    const e = 1 - pow(1 - rbT, 3);
+    rainbow.scale.setScalar(0.02 + e);
+    rainbow.children.forEach(m => m.material.opacity = 0.82 * e);
+  }
+  // --- ヒントの手（しばらく触られないとき：雲から人の上へ） ---
+  const idle = now - lastActive;
+  const hintOn = S.phase === 'play' && !held && (idle > (S.attaches === 0 ? 3.5 : 9));
+  hand.visible = hintOn;
+  if (hintOn) {
+    hintT += dt;
+    let from = null, bd = Infinity;
+    const to = people[maxCount > 0 ? maxI : 2];
+    for (const c of clusters) if (freeOK(c)) { const d = hypot(c.cx - to.x, c.cz - to.z); if (d < bd && d > 2) { bd = d; from = c; } }
+    if (from) {
+      const u = (hintT % 2.6) / 2.6, e = u < 0.15 ? 0 : u > 0.8 ? 1 : (u - 0.15) / 0.65, ee = e * e * (3 - 2 * e);
+      const fx = lerp(from.cx, to.x, ee), fz = lerp(from.cz, to.z, ee), fy = lerp(from.cy, stackBaseY(to.count) + 0.6, ee);
+      hand.position.set(fx + 0.3, fy + 1.1 - (u < 0.15 ? u / 0.15 * 0.4 : 0.4) + 0.1 * sin(now * 4), fz + 2.2);
+      hand.userData.mat.opacity = 0.85 * clamp(u < 0.1 ? u / 0.1 : u > 0.9 ? (1 - u) / 0.1 : 1);
+    } else hand.visible = false;
+  } else hintT = 0;
+
+  // --- 段階 ---
+  let stage = 1;
+  if (maxCount >= HEAVY_N) stage = 2;
+  if (people.some(p => p.flipped)) stage = 3;
+  if (people.some(p => p.floating)) stage = 4;
+  if (S.phase === 'end') stage = 5;
+  S.stage = max(S.stage, stage);
+  if (S.phase === 'end' && endT > 4.2) again.hidden = false;
+
+  // --- 状態の書き出し ---
+  S.freeClouds = freeClouds; S.freeClusters = freeClusters; S.skyClear = +clear.toFixed(3);
+  people.forEach((p, i) => { S.counts[i] = p.count; S.pond[i] = +p.P.toFixed(1); S.pondLevel[i] = +p.lvl.toFixed(3); S.heavy[i] = p.heavy; S.flipped[i] = p.flipped; S.floating[i] = p.floating; });
+  S.sunnyHouses = sunny; S.flowersBloomed = bloomed; S.ducks = duckN; S.rainbow = +(rainbow.visible ? rbT : 0).toFixed(2); S.drops = nDrops;
+  return { maxCount, maxI };
+}
+
+function updatePerson(p, dt, maxI, maxCount) {
+  const n = p.count, ending = S.phase === 'end';
+  // 傘の開き・裏返り
+  p.open = damp(p.open, (p.drizzle || p.flipped) ? 1 : 0, 6, dt);
+  p.flipT = damp(p.flipT, p.flipped ? 1 : 0, 7, dt);
+  p.boatT = damp(p.boatT, p.floating ? 1 : 0, 3, dt);
+  p.spin = max(0, p.spin - dt * 1.4);
+  const wob = p.heavy && !p.flipped ? 0.18 * sin(now * 19 + p.i) : 0;
+  const op = p.open;
+  p.canopy.scale.set(lerp(0.18, 1, op) * (1 + 0.18 * p.flipT + 0.25 * p.boatT), lerp(1.5, 1, op) * lerp(1, -1.2, p.flipT), lerp(0.18, 1, op) * (1 + 0.18 * p.flipT + 0.25 * p.boatT));
+  p.canopy.rotation.set(wob * 0.6, p.spin * 9, wob + (p.flipped && !p.floating ? 0.25 * sin(now * 7 + p.i) : 0));
+  // 普段：右手で傘 ／ 浮いたとき：裏返った傘が舟になる
+  const ux = lerp(0.52, 0, p.boatT), uy = lerp(lerp(-0.05, 0.5, op), -1.5, p.boatT), uz = lerp(0.12, 0, p.boatT);
+  p.umb.position.set(ux, uy, uz);
+  // 体の上下：ジャンプ、浮かぶ
+  if (p.floating) {
+    p.jumpY = damp(p.jumpY, 0, 4, dt); p.jumpV = 0;
+  } else {
+    p.jumpV -= 18 * dt; p.jumpY += p.jumpV * dt;
+    if (p.jumpY <= 0) {
+      p.jumpY = 0;
+      if (ending && p.cheer && p.jumpV < 0) { p.jumpV = 0; p.cheerT -= dt; if (p.cheerT <= 0) { p.jumpV = 4.6; p.cheerT = 0.35 + 0.2 * mr(); } }
+      else p.jumpV = 0;
+    }
+  }
+  const floatY = p.floating ? (p.lvl - 0.15 + 0.08 * sin(now * 2.2 + p.i)) * p.boatT : 0;
+  p.ox = p.floating ? 0.35 * sin(now * 0.5 + p.i) * p.boatT : 0;
+  p.oz = p.floating ? 0.25 * sin(now * 0.37 + p.i * 2) * p.boatT : 0;
+  const shiver = p.heavy && !p.floating ? 0.035 * sin(now * 41 + p.i * 3) : 0;
+  p.g.position.set(p.x + p.ox + shiver, p.jumpY + floatY, p.z + p.oz);
+  p.g.rotation.z = p.floating ? 0.12 * sin(now * 1.7 + p.i) : 0.03 * sin(now * 1.3 + p.i);
+  // 結末の振る舞い
+  p.cheer = ending && ((S.endState === 'S_HITORI' && p.i !== victim) || (S.endState === 'S_UKU' && n === 0));
+  const sneezy = ending && !p.floating && n > 0 && S.endState !== 'S_HITORI';
+  if (sneezy) {
+    p.sneezeT -= dt;
+    if (p.sneezeT <= 0) { p.sneezeT = 1.8 + mr() * 1.4; p.sn = 0.35; sfx.sneeze(); splash(p.x, 1.55 * PS + p.jumpY, p.z + 0.5, 8, 1.2); log('sneeze', { person: p.i }); }
+  }
+  p.sn = max(0, (p.sn || 0) - dt);
+  // 顔と腕
+  const surprised = !p.floating && (p.surprise > 0 || p.heavy || p.targeted);
+  p.surprise = max(0, p.surprise - dt);
+  const ey = surprised ? 1.7 : 1;
+  p.eyeL.scale.set(surprised ? 1.25 : 1, ey, 1); p.eyeR.scale.copy(p.eyeL.scale);
+  p.mouthO.visible = surprised || p.sn > 0; p.mouthS.visible = !p.mouthO.visible;
+  p.hair.scale.y = damp(p.hair.scale.y, p.flipped && !p.floating ? 0.72 : 1, 4, dt);
+  const lookUp = p.targeted || (n > 0 && !p.floating) ? -0.45 : 0;
+  let yawLook = 0;
+  if (maxI >= 0 && maxI !== p.i && maxCount >= HEAVY_N) yawLook = clamp(atan2(people[maxI].x - p.x, people[maxI].z - p.z), -1.1, 1.1) * 0.8;
+  p.look = damp(p.look, yawLook, 3, dt);
+  p.headG.rotation.set(lookUp + (p.sn > 0 ? 0.5 * sin(p.sn * 9) : 0), p.look, 0.08 * sin(now * 2 + p.i));
+  p.inner.rotation.y = p.look * 0.4;
+  let aR, aL;
+  if (p.floating) { aR = 2.6 + 0.35 * sin(now * 5 + p.i); aL = -2.6 - 0.35 * sin(now * 5 + p.i + 1); }
+  else if (p.cheer) { aR = 2.8 + 0.2 * sin(now * 10); aL = -2.8 - 0.2 * sin(now * 10); }
+  else if (p.flipped) { aR = 2.75; aL = -1.6 - 0.9 * abs(sin(now * 9 + p.i)); }
+  else if (p.heavy) { aR = 2.75; aL = -0.9 - 0.6 * abs(sin(now * 12 + p.i)); }
+  else { aR = lerp(0.45, 2.75, op); aL = -0.25 - 0.06 * sin(now * 2 + p.i); }
+  p.armR.rotation.z = damp(p.armR.rotation.z, aR, 10, dt);
+  p.armL.rotation.z = damp(p.armL.rotation.z, aL, 10, dt);
+  const sit = p.boatT;
+  p.legL.rotation.x = p.legR.rotation.x = -1.2 * sit;
+  p.legL.position.z = p.legR.position.z = 0.12 * sit;
+  // 狙われ印
+  p.ring.visible = p.targeted;
+  if (p.targeted) { const s = 1 + 0.12 * sin(now * 10); p.ring.scale.set(s, s, s); p.ring.position.set(p.x, 0.14 + p.lvl, p.z); }
+}
+
+// ---------- カメラ（ドラッグに合わせて回り、集まるほど寄る） ----------
+function updateCamera(dt, mc) {
+  const aspect = W / H;
+  baseDist = 33 * max(1, (1194 / 834) / aspect);
+  let yaw = 0, pitch = 36 * D2R, dist = baseDist, tx = 0, ty = 1.2, tz = -0.6, r = 1.4;
+  if (S.phase === 'play') {
+    if (held) { yaw = clamp(held.cx / 14, -1, 1) * 7 * D2R; r = 1.2; dist = cam.dist; tx = cam.tx; tz = cam.tz; }
+    else if (mc.maxCount > 0) {
+      const p = people[mc.maxI], w = 0.32 * mc.maxCount / CLOUD_TOTAL;
+      tx = p.x * w; tz = -0.6 + (p.z + 0.6) * w; dist = baseDist * (1 - 0.1 * mc.maxCount / CLOUD_TOTAL);
+      yaw = clamp(p.x / 14, -1, 1) * 5 * D2R * mc.maxCount / CLOUD_TOTAL;
+    }
+    yaw += 1.5 * D2R * sin(now * 0.2);
+  } else {
+    const v = people[victim];
+    if (S.endState === 'S_HITORI') { tx = v.x; ty = 2.6; tz = v.z; dist = baseDist * 0.64; pitch = 27 * D2R; yaw = 0.42 * sin(endT * 0.22); }
+    else if (S.endState === 'S_UKU') { tx = v.x * 0.6; ty = 2.2; tz = v.z * 0.6 - 0.4; dist = baseDist * 0.8; pitch = 31 * D2R; yaw = 0.3 * sin(endT * 0.2); }
+    else { dist = baseDist * 1.04; pitch = 40 * D2R; yaw = 0.35 * sin(endT * 0.18); }
+    r = 0.9;
+  }
+  cam.yaw = damp(cam.yaw, yaw, r, dt); cam.pitch = damp(cam.pitch, pitch, r, dt); cam.dist = damp(cam.dist, dist, r, dt);
+  cam.tx = damp(cam.tx, tx, r, dt); cam.ty = damp(cam.ty, ty, r, dt); cam.tz = damp(cam.tz, tz, r, dt);
+  const cp = cos(cam.pitch);
+  camera.position.set(cam.tx + cam.dist * cp * sin(cam.yaw), cam.ty + cam.dist * sin(cam.pitch), cam.tz + cam.dist * cp * cos(cam.yaw));
+  camera.lookAt(cam.tx, cam.ty, cam.tz);
+  camera.updateMatrixWorld();
+}
+
+function resize() {
+  W = canvas.clientWidth || innerWidth; H = canvas.clientHeight || innerHeight;
+  renderer.setSize(W, H, false);
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+  pxs = min(W / 1194, H / 834);
+}
+window.addEventListener('resize', resize);
+if (window.visualViewport) visualViewport.addEventListener('resize', resize);
+resize();
+reset();
+cam.dist = baseDist;
+updateCamera(1, { maxCount: 0, maxI: -1 });
+
+window.__c81 = {
+  state: S,
+  C: { CLOUD_TOTAL, HOUSE_N, PEOPLE_N, TREE_N, RAIN_MAX, SPLASH_MAX, DUCK_MAX, RAIN_EXP, HEAVY_N, FLIP_N, FLOAT_N, P_FLOAT, P_DUCK0, SNAP_PX, PICK_PX },
+  judge,
+  snap: (x, y) => snapPerson(x, y),
+  personScreen: i => { const p = people[i]; return { head: toScreen(p.x, 2.2, p.z), above: toScreen(p.x, stackBaseY(p.count) + 0.6, p.z) }; },
+  freeScreens: () => clusters.filter(freeOK).map(c => { const s = toScreen(c.cx, c.cy + 0.6, c.cz); return { id: c.id, n: c.members.length, x: s[0], y: s[1] }; }),
+  reset: () => reset(),
+};
+
+let last = performance.now();
+function frame(t) {
+  const dt = min(0.05, (t - last) / 1000 || 0.016); last = t; now += dt;
+  const mc = update(dt);
+  updateCamera(dt, mc);
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
